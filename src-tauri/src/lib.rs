@@ -33,8 +33,7 @@ struct AppState {
     preferences: Mutex<WidgetPreferences>,
     preferences_path: PathBuf,
     fetch_lock: tokio::sync::Mutex<()>,
-    snapshot_cache: Mutex<Option<(Instant, Vec<ProviderSnapshot>)>>,
-    persisted_snapshots: Mutex<Vec<ProviderSnapshot>>,
+    snapshot_cache: Mutex<Option<(Instant, Option<String>, Vec<ProviderSnapshot>)>>,
     snapshot_cache_path: PathBuf,
     account_quota_cache: Mutex<HashMap<String, (u64, Instant, AccountWeeklyQuota)>>,
     account_generation: AtomicU64,
@@ -90,15 +89,14 @@ fn load_persisted_snapshots(path: &PathBuf) -> Vec<ProviderSnapshot> {
         .unwrap_or_default()
 }
 
-fn persist_successful_snapshots(path: &PathBuf, values: &[ProviderSnapshot]) -> Result<(), String> {
+fn persist_successful_snapshots(path: &PathBuf, account_id: &str, values: &[ProviderSnapshot]) -> Result<(), String> {
     let successful = values.iter().filter(|snapshot| snapshot.status == "ok").cloned().collect::<Vec<_>>();
     if successful.is_empty() {
         return Ok(());
     }
-    let identity = codex::current_credential_identity().map_err(str::to_string)?;
     let cache = PersistedSnapshotCache {
         schema_version: SNAPSHOT_CACHE_SCHEMA_VERSION,
-        account_id: identity.account_id,
+        account_id: account_id.to_owned(),
         snapshots: successful,
     };
     if let Some(parent) = path.parent() {
@@ -123,15 +121,26 @@ fn persist_successful_snapshots(path: &PathBuf, values: &[ProviderSnapshot]) -> 
 }
 
 fn clear_persisted_snapshots(state: &AppState) {
-    if let Ok(mut values) = state.persisted_snapshots.lock() {
-        values.clear();
-    }
     match fs::remove_file(&state.snapshot_cache_path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => eprintln!("failed to clear snapshot cache: {error}"),
     }
     let _ = fs::remove_file(state.snapshot_cache_path.with_extension("json.bak"));
+}
+
+fn current_account_id() -> Option<String> {
+    codex::current_credential_identity().ok().map(|identity| identity.account_id)
+}
+
+fn cached_snapshots(state: &AppState, ttl: Option<Duration>) -> Option<Vec<ProviderSnapshot>> {
+    let account_id = current_account_id();
+    let cache = state.snapshot_cache.lock().ok()?;
+    let (time, cached_account_id, values) = cache.as_ref()?;
+    if cached_account_id != &account_id || ttl.is_some_and(|ttl| time.elapsed() >= ttl) {
+        return None;
+    }
+    Some(values.clone())
 }
 
 fn inactive_account_quota_is_fresh(updated_at: Instant) -> bool {
@@ -168,21 +177,28 @@ async fn fetch_current_account_snapshots(state: &AppState) -> Vec<ProviderSnapsh
     const MAX_ACCOUNT_CHANGES_DURING_FETCH: usize = 4;
     for _ in 0..MAX_ACCOUNT_CHANGES_DURING_FETCH {
         let generation = state.account_generation.load(Ordering::SeqCst);
-        let values = vec![codex::fetch_snapshot(&state.client).await];
-        if generation != state.account_generation.load(Ordering::SeqCst) {
+        let (account_id, snapshot) = codex::fetch_snapshot(&state.client).await;
+        let values = vec![snapshot];
+        if generation != state.account_generation.load(Ordering::SeqCst)
+            || account_id != current_account_id()
+        {
             continue;
         }
         if let Ok(mut cache) = state.snapshot_cache.lock() {
-            *cache = Some((Instant::now(), values.clone()));
+            *cache = Some((Instant::now(), account_id.clone(), values.clone()));
         }
-        if generation == state.account_generation.load(Ordering::SeqCst) {
-            if values.iter().any(|snapshot| snapshot.status == "ok") {
-                if let Err(error) = persist_successful_snapshots(&state.snapshot_cache_path, &values) {
+        if generation == state.account_generation.load(Ordering::SeqCst)
+            && account_id == current_account_id()
+        {
+            if let Some(account_id) = account_id.as_deref() {
+                if let Err(error) = persist_successful_snapshots(&state.snapshot_cache_path, account_id, &values) {
                     eprintln!("{error}");
                 }
-                if let Ok(mut cached) = state.persisted_snapshots.lock() {
-                    *cached = snapshots_for_startup(&values);
-                }
+            }
+            if generation != state.account_generation.load(Ordering::SeqCst)
+                || account_id != current_account_id()
+            {
+                continue;
             }
             return values;
         }
@@ -197,10 +213,8 @@ async fn fetch_snapshots_uncached(state: &State<'_, AppState>) -> Vec<ProviderSn
     let _guard = match state.fetch_lock.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            if let Ok(cache) = state.snapshot_cache.lock() {
-                if let Some((_, values)) = &*cache {
-                    return values.clone();
-                }
+            if let Some(values) = cached_snapshots(state.inner(), None) {
+                return values;
             }
             return vec![ProviderSnapshot::failure(
                 "unavailable",
@@ -256,20 +270,14 @@ fn persist_preferences(path: &PathBuf, value: &WidgetPreferences) -> Result<(), 
 #[tauri::command]
 async fn get_snapshots(state: State<'_, AppState>) -> Result<Vec<ProviderSnapshot>, String> {
     const CACHE_TTL: Duration = Duration::from_secs(30);
-    if let Ok(cache) = state.snapshot_cache.lock() {
-        if let Some((time, values)) = &*cache {
-            if time.elapsed() < CACHE_TTL {
-                return Ok(values.clone());
-            }
-        }
+    if let Some(values) = cached_snapshots(state.inner(), Some(CACHE_TTL)) {
+        return Ok(values);
     }
     let _guard = match state.fetch_lock.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            if let Ok(cache) = state.snapshot_cache.lock() {
-                if let Some((_, values)) = &*cache {
-                    return Ok(values.clone());
-                }
+            if let Some(values) = cached_snapshots(state.inner(), None) {
+                return Ok(values);
             }
             return Ok(vec![ProviderSnapshot::failure(
                 "unavailable",
@@ -277,12 +285,8 @@ async fn get_snapshots(state: State<'_, AppState>) -> Result<Vec<ProviderSnapsho
             )]);
         }
     };
-    if let Ok(cache) = state.snapshot_cache.lock() {
-        if let Some((time, values)) = &*cache {
-            if time.elapsed() < CACHE_TTL {
-                return Ok(values.clone());
-            }
-        }
+    if let Some(values) = cached_snapshots(state.inner(), Some(CACHE_TTL)) {
+        return Ok(values);
     }
     Ok(fetch_current_account_snapshots(state.inner()).await)
 }
@@ -294,7 +298,7 @@ async fn refresh_snapshots(state: State<'_, AppState>) -> Result<Vec<ProviderSna
 
 #[tauri::command]
 fn get_cached_snapshots(state: State<'_, AppState>) -> Vec<ProviderSnapshot> {
-    state.persisted_snapshots.lock().map(|values| values.clone()).unwrap_or_default()
+    load_persisted_snapshots(&state.snapshot_cache_path)
 }
 
 #[tauri::command]
@@ -393,11 +397,8 @@ async fn get_account_weekly_quotas(
     let mut quotas = Vec::with_capacity(profile_ids.len());
     for profile_id in profile_ids {
         if vault_view.active_profile_id.as_deref() == Some(profile_id.as_str()) {
-            let snapshot = state
-                .snapshot_cache
-                .lock()
-                .ok()
-                .and_then(|cache| cache.as_ref().and_then(|(_, values)| values.first().cloned()));
+            let snapshot = cached_snapshots(state.inner(), None)
+                .and_then(|values| values.first().cloned());
             quotas.push(match snapshot {
                 Some(snapshot) => weekly_quota_from_snapshot(profile_id, snapshot),
                 None => AccountWeeklyQuota {
@@ -867,12 +868,8 @@ fn account_window_theme_from_state(state: &AppState) -> AccountWindowTheme {
         .lock()
         .map(|preferences| preferences.palette_colors.clone())
         .unwrap_or_else(|_| WidgetPreferences::default().palette_colors);
-    let percent = state
-        .snapshot_cache
-        .lock()
-        .ok()
-        .and_then(|cache| cache.as_ref().cloned())
-        .and_then(|(_, snapshots)| {
+    let percent = cached_snapshots(state, None)
+        .and_then(|snapshots| {
             snapshots
                 .into_iter()
                 .find(|snapshot| snapshot.provider == "codex")
@@ -1305,7 +1302,6 @@ pub fn run() {
             let accounts_root = data_dir.join("accounts");
             let account_login_root = accounts_root.join("login-tasks");
             let preferences = load_preferences(&preferences_path);
-            let persisted_snapshots = load_persisted_snapshots(&snapshot_cache_path);
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(12))
                 .redirect(reqwest::redirect::Policy::none())
@@ -1319,7 +1315,6 @@ pub fn run() {
                 preferences_path,
                 fetch_lock: tokio::sync::Mutex::new(()),
                 snapshot_cache: Mutex::new(None),
-                persisted_snapshots: Mutex::new(persisted_snapshots),
                 snapshot_cache_path,
                 account_quota_cache: Mutex::new(HashMap::new()),
                 account_generation: AtomicU64::new(0),
@@ -1510,6 +1505,17 @@ mod account_quota_tests {
         assert_eq!(loaded[0].status, "stale");
         assert_eq!(loaded[0].short_window.as_ref().unwrap().remaining_percent, 74.0);
         assert!(decode_persisted_snapshots(&raw, "account-b").is_empty());
+    }
+
+    #[test]
+    fn persists_quota_under_the_request_account_without_relabeling_it() {
+        let root = std::env::temp_dir().join(format!("quota-cache-test-{}", uuid::Uuid::new_v4()));
+        let path = root.join("snapshot-cache.json");
+        persist_successful_snapshots(&path, "request-account-a", &[successful_snapshot()]).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(decode_persisted_snapshots(&raw, "request-account-a").len(), 1);
+        assert!(decode_persisted_snapshots(&raw, "current-account-b").is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

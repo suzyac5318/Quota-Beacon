@@ -532,12 +532,13 @@ pub(crate) async fn fetch_snapshot_from_bytes(
     fetch_snapshot_with_auth(client, auth).await
 }
 
-pub async fn fetch_snapshot(client: &reqwest::Client) -> ProviderSnapshot {
+pub async fn fetch_snapshot(client: &reqwest::Client) -> (Option<String>, ProviderSnapshot) {
     let auth = match load_auth() {
         Ok(value) => value,
-        Err(message) => return ProviderSnapshot::failure("signed_out", message),
+        Err(message) => return (None, ProviderSnapshot::failure("signed_out", message)),
     };
-    fetch_snapshot_with_auth(client, auth).await
+    let account_id = auth.account_id.clone();
+    (account_id, fetch_snapshot_with_auth(client, auth).await)
 }
 
 #[cfg(test)]

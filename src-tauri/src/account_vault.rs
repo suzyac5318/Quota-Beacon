@@ -305,11 +305,20 @@ impl AccountVault {
             return Err("Saved account credentials do not match their metadata.".into());
         }
 
-        self.sync_current_credentials()?;
-        let current_raw = codex::read_auth_bytes(&self.auth_path).map_err(str::to_string)?;
-        if let Some(active_id) = self.active_profile_for_raw(&current_raw) {
-            let encrypted_recovery = protect(&current_raw)?;
-            atomic_write(&self.recovery_path(&active_id), &encrypted_recovery)?;
+        // A missing login is recoverable from the saved vault. Other read errors
+        // must still stop the switch so an unsafe or unreadable file is preserved.
+        let current_raw = match fs::symlink_metadata(&self.auth_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            _ => {
+                self.sync_current_credentials()?;
+                Some(codex::read_auth_bytes(&self.auth_path).map_err(str::to_string)?)
+            }
+        };
+        if let Some(raw) = current_raw.as_deref() {
+            if let Some(active_id) = self.active_profile_for_raw(raw) {
+                let encrypted_recovery = protect(raw)?;
+                atomic_write(&self.recovery_path(&active_id), &encrypted_recovery)?;
+            }
         }
 
         if let Err(error) = atomic_replace(&self.auth_path, &target_raw) {
@@ -320,7 +329,7 @@ impl AccountVault {
             .map(|identity| fingerprint(&identity) == target.account_fingerprint)
             .unwrap_or(false);
         if !verified {
-            let restore = atomic_replace(&self.auth_path, &current_raw);
+            let restore = self.restore_login(current_raw.as_deref());
             return Err(match restore {
                 Ok(()) => {
                     "Account switch verification failed; the previous login was restored.".into()
@@ -343,7 +352,7 @@ impl AccountVault {
         let persist_result = self.persist_state();
         if let Err(error) = persist_result {
             self.state.active_profile_id = previous_active_profile_id;
-            let restore = atomic_replace(&self.auth_path, &current_raw);
+            let restore = self.restore_login(current_raw.as_deref());
             return Err(match restore {
                 Ok(()) => format!(
                     "Account metadata update failed; the previous login was restored: {error}"
@@ -382,6 +391,13 @@ impl AccountVault {
             return Err("Saved account credentials do not match their metadata.".into());
         }
         Ok(raw)
+    }
+
+    fn restore_login(&self, previous: Option<&[u8]>) -> Result<(), String> {
+        match previous {
+            Some(raw) => atomic_replace(&self.auth_path, raw),
+            None => remove_file_if_regular(&self.auth_path),
+        }
     }
 
     fn sync_current_credentials(&mut self) -> Result<(), String> {
@@ -704,6 +720,43 @@ mod tests {
         let encrypted = protect(&raw).unwrap();
         assert!(!String::from_utf8_lossy(&encrypted).contains("secret-marker"));
         assert_eq!(unprotect(&encrypted).unwrap(), raw);
+    }
+
+    #[test]
+    fn restores_a_saved_account_when_the_current_login_is_missing() {
+        let (root, auth, mut vault) = test_vault();
+        let saved = fixture("account-a", "alice@example.com", "saved");
+        atomic_write(&auth, &saved).unwrap();
+        let id = vault.save_current("Personal").unwrap().active_profile_id.unwrap();
+        fs::remove_file(&auth).unwrap();
+        assert!(vault.switch_to(&id).unwrap().credentials_switched);
+        assert_eq!(codex::read_auth_bytes(&auth).unwrap(), saved);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restores_signed_out_state_when_recovery_metadata_commit_fails() {
+        let (root, auth, mut vault) = test_vault();
+        atomic_write(&auth, &fixture("account-a", "alice@example.com", "saved")).unwrap();
+        let id = vault.save_current("Personal").unwrap().active_profile_id.unwrap();
+        fs::remove_file(&auth).unwrap();
+        vault.fail_switch_commit = true;
+        assert!(vault.switch_to(&id).unwrap_err().contains("previous login was restored"));
+        assert!(!auth.exists());
+        assert_eq!(vault.view().unwrap().active_profile_id, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_overwrite_an_unsafe_current_login_during_recovery() {
+        let (root, auth, mut vault) = test_vault();
+        atomic_write(&auth, &fixture("account-a", "alice@example.com", "saved")).unwrap();
+        let id = vault.save_current("Personal").unwrap().active_profile_id.unwrap();
+        fs::remove_file(&auth).unwrap();
+        fs::create_dir(&auth).unwrap();
+        assert!(vault.switch_to(&id).is_err());
+        assert!(auth.is_dir());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

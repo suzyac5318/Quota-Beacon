@@ -3,7 +3,7 @@ mod windows_impl {
     use std::{
         collections::{HashMap, HashSet},
         fs::{self, File},
-        io::{BufRead, BufReader, Seek, SeekFrom},
+        io::{BufRead, BufReader, Read, Seek, SeekFrom},
         path::{Path, PathBuf},
         sync::{Arc, Mutex},
         thread,
@@ -155,6 +155,10 @@ mod windows_impl {
                 self.path.clone()
             };
             let Some(path) = path else { return Vec::new() };
+            self.read_events_from_path(path)
+        }
+
+        fn read_events_from_path(&mut self, path: PathBuf) -> Vec<ActivityEvent> {
             let initial_read = self.path.as_ref() != Some(&path);
             if initial_read {
                 self.path = Some(path.clone());
@@ -165,17 +169,37 @@ mod windows_impl {
             let Ok(mut file) = File::open(path) else {
                 return Vec::new();
             };
+            if file.metadata().is_ok_and(|metadata| metadata.len() < self.offset) {
+                self.offset = 0;
+            }
+            let skip_partial = if initial_read && self.offset > 0 {
+                let mut previous = [0];
+                file.seek(SeekFrom::Start(self.offset - 1)).is_ok()
+                    && file.read_exact(&mut previous).is_ok()
+                    && previous[0] != b'\n'
+            } else {
+                false
+            };
             if file.seek(SeekFrom::Start(self.offset)).is_err() {
                 return Vec::new();
             }
             let mut reader = BufReader::new(file);
-            if self.offset > 0 {
+            if skip_partial {
                 let mut partial = String::new();
                 let _ = reader.read_line(&mut partial);
             }
             let mut events = Vec::new();
             let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            loop {
+                let line_start = reader.stream_position().unwrap_or(self.offset);
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if !line.ends_with('\n') {
+                    // Keep an unfinished appended line for the next poll.
+                    let _ = reader.seek(SeekFrom::Start(line_start));
+                    break;
+                }
                 if let Some(event) = activity_event(&line) {
                     events.push(event);
                 }
@@ -189,6 +213,35 @@ mod windows_impl {
             } else {
                 events
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+
+        fn event(id: &str) -> String {
+            format!("threadId={id} rendererWindowId=1 rendererWindowFocused=true\n")
+        }
+
+        #[test]
+        fn reads_the_first_appended_event_and_retries_partial_lines() {
+            let path = std::env::temp_dir().join(format!("quota-log-test-{}.log", uuid::Uuid::new_v4()));
+            fs::write(&path, event("first")).unwrap();
+            let mut tail = LogTail::default();
+            assert_eq!(tail.read_events_from_path(path.clone())[0].conversation_id, "first");
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(event("second").as_bytes()).unwrap();
+            assert_eq!(tail.read_events_from_path(path.clone())[0].conversation_id, "second");
+            file.write_all(event("third").trim_end().as_bytes()).unwrap();
+            assert!(tail.read_events_from_path(path.clone()).is_empty());
+            file.write_all(b"\n").unwrap();
+            assert_eq!(tail.read_events_from_path(path.clone())[0].conversation_id, "third");
+            drop(file);
+            fs::write(&path, event("new")).unwrap();
+            assert_eq!(tail.read_events_from_path(path.clone())[0].conversation_id, "new");
+            fs::remove_file(path).unwrap();
         }
     }
 
