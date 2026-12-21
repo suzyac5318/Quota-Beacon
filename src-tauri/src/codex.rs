@@ -39,14 +39,12 @@ fn account_id_from_jwt(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
-    pick_string(
-        &value,
-        &[
-            "https://api.openai.com/auth.chatgpt_account_id",
-            "chatgpt_account_id",
-        ],
-    )
-    .map(str::to_owned)
+    value.pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            pick_string(&value, &["https://api.openai.com/auth.chatgpt_account_id", "chatgpt_account_id"])
+        })
+        .map(str::to_owned)
 }
 
 fn jwt_payload(token: &str) -> Option<Value> {
@@ -338,7 +336,8 @@ fn find_window<'a>(
 
 fn safe_http_failure(status: reqwest::StatusCode) -> (&'static str, &'static str) {
     match status.as_u16() {
-        401 | 403 => ("signed_out", "Codex login expired. Please sign in again."),
+        403 => ("unavailable", "Quota service denied access. Retrying automatically."),
+        401 => ("signed_out", "Codex login expired. Please sign in again."),
         429 => (
             "unavailable",
             "Quota service is rate limited. It will retry automatically.",
@@ -538,12 +537,25 @@ pub async fn fetch_snapshot(client: &reqwest::Client) -> (Option<String>, Provid
         Err(message) => return (None, ProviderSnapshot::failure("signed_out", message)),
     };
     let account_id = auth.account_id.clone();
-    (account_id, fetch_snapshot_with_auth(client, auth).await)
+    let mut snapshot = fetch_snapshot_with_auth(client, auth).await;
+    if snapshot.status == "signed_out" && account_id.is_some() {
+        // A rejected quota request does not establish that Desktop signed out.
+        snapshot = ProviderSnapshot::failure("unavailable", "Quota authorization failed. Retrying automatically.");
+    }
+    (account_id, snapshot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_forbidden_from_missing_login() {
+        assert_eq!(safe_http_failure(reqwest::StatusCode::FORBIDDEN).0, "unavailable");
+        assert_eq!(safe_http_failure(reqwest::StatusCode::UNAUTHORIZED).0, "signed_out");
+        let payload = URL_SAFE_NO_PAD.encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"nested"}}"#);
+        assert_eq!(account_id_from_jwt(&format!("h.{payload}.s")).as_deref(), Some("nested"));
+    }
 
     #[test]
     fn reports_network_failures_as_retryable_offline_state() {

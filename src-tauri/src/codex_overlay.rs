@@ -42,6 +42,7 @@ mod windows_impl {
     struct ActivityEvent {
         renderer_window_id: String,
         conversation_id: String,
+        route_only: bool,
     }
 
     unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -93,16 +94,18 @@ mod windows_impl {
         })
     }
 
-    fn newest_log(directory: &Path) -> Option<PathBuf> {
-        fn visit(directory: &Path, newest: &mut Option<(std::time::SystemTime, PathBuf)>) {
+    fn newest_log(directory: &Path, pid: u32) -> Option<PathBuf> {
+        fn visit(directory: &Path, marker: &str, newest: &mut Option<(std::time::SystemTime, PathBuf)>) {
             let Ok(entries) = fs::read_dir(directory) else {
                 return;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    visit(&path, newest);
-                } else if path.extension().and_then(|value| value.to_str()) == Some("log") {
+                    visit(&path, marker, newest);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("log")
+                    && entry.file_name().to_string_lossy().contains(marker)
+                {
                     let modified = entry.metadata().and_then(|value| value.modified()).ok();
                     if let Some(modified) = modified {
                         if newest.as_ref().is_none_or(|current| modified > current.0) {
@@ -113,7 +116,7 @@ mod windows_impl {
             }
         }
         let mut newest = None;
-        visit(directory, &mut newest);
+        visit(directory, &format!("-{pid}-t0-"), &mut newest);
         newest.map(|(_, path)| path)
     }
 
@@ -125,6 +128,18 @@ mod windows_impl {
     }
 
     fn activity_event(line: &str) -> Option<ActivityEvent> {
+        // Desktop logs the visible route separately from background thread activity.
+        if line.contains("IAB_LIFECYCLE received browser sidebar owner sync") {
+            let route = field(line, "ownerRoutePath=")?;
+            let id = route.strip_prefix("/local/")
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                .unwrap_or_default();
+            return Some(ActivityEvent {
+                renderer_window_id: field(line, "windowId=")?,
+                conversation_id: id.to_owned(),
+                route_only: true,
+            });
+        }
         if !line.contains("rendererWindowFocused=true") {
             return None;
         }
@@ -135,13 +150,14 @@ mod windows_impl {
             return None;
         }
         Some(ActivityEvent {
+            route_only: false,
             renderer_window_id: field(line, "rendererWindowId=")?,
             conversation_id: field(line, "conversationId=").or_else(|| field(line, "threadId="))?,
         })
     }
 
     impl LogTail {
-        fn read_events(&mut self) -> Vec<ActivityEvent> {
+        fn read_events(&mut self, pid: u32) -> Vec<ActivityEvent> {
             let should_discover = self.path.is_none()
                 || self
                     .last_discovery
@@ -149,7 +165,7 @@ mod windows_impl {
             let path = if should_discover {
                 self.last_discovery = Some(Instant::now());
                 logs_root()
-                    .and_then(|root| newest_log(&root))
+                    .and_then(|root| newest_log(&root, pid))
                     .or_else(|| self.path.clone())
             } else {
                 self.path.clone()
@@ -221,6 +237,17 @@ mod windows_impl {
         use super::*;
         use std::io::Write;
 
+        #[test]
+        fn visible_route_overrides_background_conversation_and_clears_on_navigation() {
+            let id = "11111111-2222-4333-8444-555555555555";
+            let prefix = "IAB_LIFECYCLE received browser sidebar owner sync conversationId=other windowId=2";
+            let event = activity_event(&format!("{prefix} ownerRoutePath=/local/{id}")).unwrap();
+            assert_eq!(event.conversation_id, id);
+            assert_eq!(event.renderer_window_id, "2");
+            assert!(activity_event(&format!("{prefix} ownerRoutePath=/settings")).unwrap().conversation_id.is_empty());
+            assert!(activity_event("thread_stream_view_activity_changed active=true conversationId=other").is_none());
+        }
+
         fn event(id: &str) -> String {
             format!("threadId={id} rendererWindowId=1 rendererWindowFocused=true\n")
         }
@@ -248,6 +275,7 @@ mod windows_impl {
     pub fn start(app: AppHandle, cache: Arc<Mutex<token_usage::TokenUsageCache>>) {
         thread::spawn(move || {
             let mut log_tail = LogTail::default();
+            let mut log_pid = 0;
             let mut renderer_to_hwnd: HashMap<String, isize> = HashMap::new();
             let mut conversations: HashMap<isize, String> = HashMap::new();
             let mut latest_activity: Option<ActivityEvent> = None;
@@ -265,7 +293,31 @@ mod windows_impl {
                 }
 
                 let mut conversation_changed = false;
-                for event in log_tail.read_events() {
+                let single = (window_handles.len() == 1)
+                    .then(|| *window_handles.iter().next().unwrap());
+                let mut pid = 0;
+                if let Some(hwnd) = last_active_hwnd.filter(|h| window_handles.contains(h)).or(single) {
+                    unsafe { GetWindowThreadProcessId(hwnd as HWND, &mut pid); }
+                }
+                if log_pid != pid {
+                    log_pid = pid;
+                    log_tail = LogTail::default();
+                    latest_activity = None;
+                    renderer_to_hwnd.clear();
+                    conversations.clear();
+                    conversation_changed = true;
+                }
+                let events = if pid == 0 { Vec::new() } else { log_tail.read_events(pid) };
+                for event in events {
+                    if event.route_only {
+                        if let Some(hwnd) = single.or_else(|| renderer_to_hwnd.get(&event.renderer_window_id).copied()) {
+                            renderer_to_hwnd.insert(event.renderer_window_id, hwnd);
+                            conversation_changed |= conversations.get(&hwnd) != Some(&event.conversation_id);
+                            conversations.insert(hwnd, event.conversation_id);
+                            if single.is_some() { last_active_hwnd = Some(hwnd); }
+                        }
+                        continue;
+                    }
                     latest_activity = Some(event.clone());
                     if codex_app_active {
                         renderer_to_hwnd.insert(event.renderer_window_id.clone(), foreground);
@@ -277,7 +329,7 @@ mod windows_impl {
                     }
                 }
                 if codex_app_active && !conversations.contains_key(&foreground) {
-                    if let Some(event) = latest_activity.as_ref() {
+                    if let Some(event) = latest_activity.as_ref().filter(|_| single.is_some()) {
                         renderer_to_hwnd.insert(event.renderer_window_id.clone(), foreground);
                         conversations.insert(foreground, event.conversation_id.clone());
                         conversation_changed = true;
@@ -301,7 +353,8 @@ mod windows_impl {
                 if token_refresh_due {
                     let conversation_id = last_active_hwnd
                         .and_then(|hwnd| conversations.get(&hwnd))
-                        .map(String::as_str);
+                        .map(String::as_str)
+                        .filter(|id| !id.is_empty());
                     let discover = conversation_changed
                         || last_full_session_discovery
                             .is_none_or(|last| last.elapsed() >= FULL_SESSION_DISCOVERY_INTERVAL);

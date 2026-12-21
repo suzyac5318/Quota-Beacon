@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountSwitcher } from "./AccountSwitcher";
 
 const mocks = vi.hoisted(() => ({
+  switchAccount: vi.fn(),
+  remove: vi.fn(), rename: vi.fn(),
   saveCurrentAccount: vi.fn(),
   getAccountVault: vi.fn(),
   getAccountWeeklyQuotas: vi.fn(),
@@ -18,25 +20,25 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../lib/accounts", () => ({
   accountCopy: () => ({
-    title: "Codex 账号", close: "关闭", saveCurrent: "保存当前账号", alias: "账号名称",
+    dismiss: "取消", confirmDelete: "删除已保存的账号？", title: "Codex 账号", close: "关闭", saveCurrent: "保存当前账号", alias: "账号名称",
     add: "添加账号", cancel: "取消登录", current: "当前使用", switch: "切换", rename: "重命名", remove: "删除",
     empty: "请先显式保存当前 Codex 登录，再添加其他账号。", browser: "请在浏览器中完成官方 Codex 登录。",
     switched: "凭据已切换；重启 Codex 后完整生效。", invalid: "重新登录", restart: "切换并重启", restartConfirm: "重启确认", localTokens: "Token 统计继续显示本机全部 Codex 会话累计。",
     weekly: "周", quotaUnavailable: "周 --", quotaExpired: "重新登录",
   }),
-  beginAccountLogin: vi.fn(), cancelAccountLogin: vi.fn(), closeAccountSwitcher: vi.fn(), deleteAccount: vi.fn(),
+  beginAccountLogin: vi.fn(), cancelAccountLogin: vi.fn(), closeAccountSwitcher: vi.fn(), deleteAccount: mocks.remove,
   getAccountVault: mocks.getAccountVault,
   getAccountWeeklyQuotas: mocks.getAccountWeeklyQuotas,
   listenAccountEvents: vi.fn(async (handlers: {
     onOpened?: (theme: { percent: number | null; colors: string[] }) => void;
     onThemeChanged?: (theme: { percent: number | null; colors: string[] }) => void;
     onSwitched?: () => void;
-  }) => { mocks.accountHandlers = handlers; return () => {}; }), pollAccountLogin: vi.fn(), renameAccount: vi.fn(),
+  }) => { mocks.accountHandlers = handlers; return () => {}; }), pollAccountLogin: vi.fn(), renameAccount: mocks.rename,
   saveCurrentAccount: mocks.saveCurrentAccount.mockResolvedValue({
     profiles: [{ id: "personal", alias: "个人号", maskedEmail: "p***@example.com", isActive: true, credentialStatus: "ready" }],
     activeProfileId: "personal", hasCurrentLogin: true, currentLoginSaved: true,
   }),
-  switchAccount: vi.fn(),
+  switchAccount: mocks.switchAccount,
 }));
 
 vi.mock("../lib/bridge", () => ({
@@ -52,6 +54,43 @@ describe("AccountSwitcher", () => {
     mocks.getAccountVault.mockReset().mockResolvedValue({ profiles: [], activeProfileId: null, hasCurrentLogin: true, currentLoginSaved: false });
     mocks.getAccountWeeklyQuotas.mockReset().mockResolvedValue([]);
     mocks.setAccountSwitcherExpanded.mockClear();
+  });
+
+  it("keeps deletion and renaming in the window and requires confirmation", async () => {
+    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    const profile = { id: "one", alias: "测试号", isActive: false, credentialStatus: "ready" };
+    const vault = { profiles: [profile], currentLoginSaved: true };
+    mocks.getAccountVault.mockResolvedValue(vault);
+    mocks.rename.mockResolvedValue(vault);
+    mocks.remove.mockResolvedValue({ ...vault, profiles: [] });
+    const view = render(<AccountSwitcher />);
+    fireEvent.click(await view.findByLabelText("删除 测试号"));
+    fireEvent.click(view.getByText("取消"));
+    expect(mocks.remove).not.toHaveBeenCalled();
+    fireEvent.click(view.getByLabelText("重命名 测试号"));
+    const input = view.getByRole("textbox");
+    fireEvent.change(input, { target: { value: " " } });
+    expect((view.getByRole("button", { name: "重命名" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(input, { target: { value: " 新名称 " } });
+    await act(async () => fireEvent.click(view.getByRole("button", { name: "重命名" })));
+    expect(mocks.rename).toHaveBeenCalledWith("one", "新名称");
+    fireEvent.click(view.getByLabelText("删除 测试号"));
+    await act(async () => fireEvent.click(view.getByRole("button", { name: "删除" })));
+    expect(mocks.remove).toHaveBeenCalledWith("one");
+    expect(view.queryByText("测试号")).toBeNull();
+  });
+
+  it("rechecks an externally changed login before switching and offers to save it", async () => {
+    const profile = { id: "one", alias: "已保存", isActive: false, credentialStatus: "ready" };
+    const vault = { profiles: [profile], hasCurrentLogin: true, currentLoginSaved: true };
+    mocks.getAccountVault.mockResolvedValue(vault);
+    const view = render(<AccountSwitcher />);
+    const button = await view.findByRole("button", { name: "切换" });
+    mocks.getAccountVault.mockResolvedValue({ ...vault, currentLoginSaved: false });
+    await act(async () => fireEvent.click(button));
+    expect(mocks.switchAccount).not.toHaveBeenCalled();
+    expect(view.getByRole("button", { name: "添加账号" }).getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(view.getByLabelText("账号名称"));
   });
 
   it("requires an explicit user action before saving the current login", async () => {
@@ -138,6 +177,17 @@ describe("AccountSwitcher", () => {
     expect(view.queryByText(/重启 Codex 后完整生效/)).toBeNull();
     await waitFor(() => expect(mocks.setAccountSwitcherExpanded).toHaveBeenLastCalledWith(false, false, false));
     timeoutSpy.mockRestore();
+  });
+
+  it("does not request another login for the current account based on an old saved credential", async () => {
+    mocks.getAccountVault.mockResolvedValue({
+      profiles: [{ id: "one", alias: "已登录", isActive: true, credentialStatus: "invalid" }],
+      activeProfileId: "one", hasCurrentLogin: true, currentLoginSaved: true,
+    });
+    mocks.getAccountWeeklyQuotas.mockResolvedValue([{ profileId: "one", remainingPercent: 62, status: "ok" }]);
+    const view = render(<AccountSwitcher />);
+    expect(await view.findByText("周 62%")).not.toBeNull();
+    expect(view.queryByText("重新登录")).toBeNull();
   });
 
   it("shows only the rounded weekly quota for each saved account", async () => {

@@ -155,15 +155,15 @@ export async function listenAccountEvents(handlers: {
 
 export function accountCopy(language: Language) {
   return language === "en" ? {
-    title: "Codex accounts", close: "Close", saveCurrent: "Save current account", alias: "Account name",
+    dismiss: "Cancel", confirmDelete: "Delete saved account?", title: "Codex accounts", close: "Close", saveCurrent: "Save current account", alias: "Account name",
     add: "Add account", cancel: "Cancel login", current: "Current", switch: "Switch", rename: "Rename", remove: "Delete",
-    empty: "Save the current Codex login before adding another account.", browser: "Complete the official Codex sign-in in your browser.",
+    empty: "Signed in. Save this account before switching.", missing: "No local login found. Switch to a saved account or sign in to Codex.", browser: "Complete the official Codex sign-in in your browser.",
     switched: "Credentials switched. Restart Codex for full effect.", invalid: "Sign in again", restart: "Switch + restart", restartConfirm: "Restarting Codex can interrupt active tasks. Continue?", localTokens: "Token totals remain cumulative for this device.",
     weekly: "Week", quotaUnavailable: "Week --", quotaExpired: "Sign in again",
   } : {
-    title: "Codex 账号", close: "关闭", saveCurrent: "保存当前账号", alias: "账号名称",
+    dismiss: "取消", confirmDelete: "删除已保存的账号？", title: "Codex 账号", close: "关闭", saveCurrent: "保存当前账号", alias: "账号名称",
     add: "添加账号", cancel: "取消登录", current: "当前使用", switch: "切换", rename: "重命名", remove: "删除",
-    empty: "请先显式保存当前 Codex 登录，再添加其他账号。", browser: "请在浏览器中完成官方 Codex 登录。",
+    empty: "已登录，切换前请先保存当前账号。", missing: "未检测到本机登录，可切换到已保存账号或登录 Codex。", browser: "请在浏览器中完成官方 Codex 登录。",
     switched: "凭据已切换；重启 Codex 后完整生效。", invalid: "重新登录", restart: "切换并重启", restartConfirm: "重启 Codex 可能中断正在运行的任务，确定继续吗？", localTokens: "Token 统计继续显示本机全部 Codex 会话累计。",
     weekly: "周", quotaUnavailable: "周 --", quotaExpired: "重新登录",
   };

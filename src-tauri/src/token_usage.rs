@@ -306,6 +306,7 @@ pub fn scan_conversation(
                 .collect();
             for path in &paths {
                 if let Some(refreshed) = refresh_cached_file(path, cache.files.get(path)) {
+                    retain_greatest_session_usage(&mut cache.sessions, &refreshed.usage);
                     cache.files.insert(path.clone(), refreshed);
                 }
             }
@@ -450,6 +451,8 @@ mod tests {
         .expect("new cumulative usage should append");
         file.sync_all().expect("appended session log should flush");
 
+        let live = super::scan_conversation(&cache, Some("session-1"), false);
+        assert_eq!(live.total_tokens, Some(270));
         let after = scan_home(&cache, &home).expect("growing history scan should succeed");
 
         assert_eq!(before.total_tokens, 110);

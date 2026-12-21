@@ -51,7 +51,7 @@ Only Windows 11 has been tested locally; clean-machine testing is separate.
 $stagedArchive = Join-Path $stage 'quota-beacon-windows-unsigned.zip'
 Compress-Archive -LiteralPath (Join-Path $stage 'Quota-Beacon.exe'), (Join-Path $stage 'README.txt'), (Join-Path $stage 'LICENSE'), (Join-Path $stage 'UPSTREAM-NOTICE.md') -DestinationPath $stagedArchive
 $verification = Join-Path $stage 'verify'
-Expand-Archive -LiteralPath $stagedArchive -DestinationPath $verification
+[System.IO.Compression.ZipFile]::ExtractToDirectory($stagedArchive, $verification)
 $originalHash = Get-Sha256 $exe
 if ((Get-Sha256 (Join-Path $verification 'Quota-Beacon.exe')) -ne $originalHash) {
     throw 'Packaged EXE hash differs from the freshly built executable.'

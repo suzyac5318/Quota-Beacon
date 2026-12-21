@@ -34,6 +34,7 @@ export default function App() {
   const [tokenUsageStatus, setTokenUsageStatus] = useState<TokenUsageStatus>("loading");
   const [conversationTokenUsage, setConversationTokenUsage] = useState<ConversationTokenUsage>({ conversationId: null, totalTokens: null });
   const [accountVault, setAccountVault] = useState<AccountVault | null>(null);
+  const accountRevision = useRef(0);
   const failures = useRef(0);
   const hasSuccessfulRefresh = useRef(false);
   const nextAutoRefreshAt = useRef(0);
@@ -98,9 +99,11 @@ export default function App() {
     if (refreshInFlight.current) return refreshInFlight.current;
     if (mode === "auto" && Date.now() < nextAutoRefreshAt.current) return Promise.resolve();
 
+    const revision = accountRevision.current;
     const request = (async () => {
       try {
         const values = await fetchSnapshots(true);
+        if (revision !== accountRevision.current) return;
         const hasFailure = values.some((item) => item.status !== "ok");
         const schedule = nextRefreshSchedule(failures.current, hasFailure, !hasSuccessfulRefresh.current);
         failures.current = schedule.failures;
@@ -123,6 +126,7 @@ export default function App() {
         }
         setSnapshots((current) => mergeSnapshots(current, values));
       } catch {
+        if (revision !== accountRevision.current) return;
         const schedule = nextRefreshSchedule(failures.current, true, !hasSuccessfulRefresh.current);
         failures.current = schedule.failures;
         nextAutoRefreshAt.current = Date.now() + schedule.delayMs;
@@ -138,18 +142,36 @@ export default function App() {
     return request;
   }, []);
 
+  const tokenScanPending = useRef(false);
+  const tokenRetry = useRef<number | null>(null);
   const refreshTokenUsage = useCallback(async () => {
+    if (tokenScanPending.current) return;
+    tokenScanPending.current = true;
     try {
       const value = await fetchTokenUsage();
       setTokenUsage(value);
       setTokenUsageStatus("ready");
+      if (tokenRetry.current !== null) window.clearTimeout(tokenRetry.current);
+      tokenRetry.current = null;
     } catch {
-      setTokenUsage(null);
       setTokenUsageStatus("unavailable");
+      if (tokenRetry.current === null) {
+        tokenRetry.current = window.setTimeout(() => {
+          tokenRetry.current = null;
+          void refreshTokenUsage();
+        }, 5_000);
+      }
+    } finally {
+      tokenScanPending.current = false;
     }
   }, []);
 
   const refreshAfterAccountSwitch = useCallback(async () => {
+    accountRevision.current += 1;
+    previousPrimary.current.clear();
+    failures.current = 0;
+    hasSuccessfulRefresh.current = false;
+    setSnapshots([]);
     const previousRequest = refreshInFlight.current;
     if (previousRequest) {
       await previousRequest.catch(() => undefined);
@@ -178,7 +200,7 @@ export default function App() {
       if (!cancelled) console.warn("Unable to read settings; continuing with defaults.", lastError);
     };
     void fetchCachedSnapshots().then((values) => {
-      if (!cancelled && values.length > 0) {
+      if (!cancelled && accountRevision.current === 0 && values.length > 0) {
         setSnapshots((current) => current.length > 0 ? mergeSnapshots(values, current) : values);
       }
     }).catch(() => undefined);
@@ -212,8 +234,6 @@ export default function App() {
     void listenAccountEvents({
       onVault: setAccountVault,
       onSwitched: () => {
-        previousPrimary.current.clear();
-        setSnapshots([]);
         void refreshAfterAccountSwitch();
       },
       onError: (message) => reportOperationError(message),
@@ -293,9 +313,14 @@ export default function App() {
   }, [refresh]);
 
   useEffect(() => {
+    tokenRetry.current = null;
     void refreshTokenUsage();
     const id = window.setInterval(() => void refreshTokenUsage(), TOKEN_USAGE_REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(id);
+    return () => {
+      window.clearInterval(id);
+      if (tokenRetry.current !== null) window.clearTimeout(tokenRetry.current);
+      tokenRetry.current = -1;
+    };
   }, [refreshTokenUsage]);
 
   useEffect(() => {

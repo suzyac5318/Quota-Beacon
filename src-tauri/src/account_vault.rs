@@ -310,8 +310,12 @@ impl AccountVault {
         let current_raw = match fs::symlink_metadata(&self.auth_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             _ => {
-                self.sync_current_credentials()?;
-                Some(codex::read_auth_bytes(&self.auth_path).map_err(str::to_string)?)
+                let raw = codex::read_auth_bytes(&self.auth_path).map_err(str::to_string)?;
+                if self.active_profile_for_raw(&raw).as_deref() == Some(profile_id) {
+                    return Err("This account is already active.".into());
+                }
+                self.sync_current_credentials(&raw)?;
+                Some(raw)
             }
         };
         if let Some(raw) = current_raw.as_deref() {
@@ -321,6 +325,13 @@ impl AccountVault {
             }
         }
 
+        let unchanged = match &current_raw {
+            Some(previous) => codex::read_auth_bytes(&self.auth_path).as_ref() == Ok(previous),
+            None => fs::symlink_metadata(&self.auth_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        };
+        if !unchanged {
+            return Err("Codex login changed. Please retry.".into());
+        }
         if let Err(error) = atomic_replace(&self.auth_path, &target_raw) {
             return Err(format!("Account switch failed before replacement: {error}"));
         }
@@ -400,10 +411,9 @@ impl AccountVault {
         }
     }
 
-    fn sync_current_credentials(&mut self) -> Result<(), String> {
-        let raw = codex::read_auth_bytes(&self.auth_path).map_err(str::to_string)?;
-        if let Some(profile_id) = self.active_profile_for_raw(&raw) {
-            self.write_credentials(&profile_id, &raw)?;
+    fn sync_current_credentials(&mut self, raw: &[u8]) -> Result<(), String> {
+        if let Some(profile_id) = self.active_profile_for_raw(raw) {
+            self.write_credentials(&profile_id, raw)?;
             if let Some(profile) = self
                 .state
                 .profiles
@@ -415,10 +425,7 @@ impl AccountVault {
             self.persist_state()?;
             return Ok(());
         }
-        if self.state.active_profile_id.is_some() {
-            return Err("The active Codex login no longer matches the saved account. Save or confirm it before switching.".into());
-        }
-        Ok(())
+        Err("Save the current Codex account before switching.".into())
     }
 
     fn active_profile_for_raw(&self, raw: &[u8]) -> Option<String> {
@@ -756,6 +763,25 @@ mod tests {
         fs::create_dir(&auth).unwrap();
         assert!(vault.switch_to(&id).is_err());
         assert!(auth.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protects_external_logins_and_never_replaces_a_refreshed_active_token() {
+        let (root, auth, mut vault) = test_vault();
+        atomic_write(&auth, &fixture("a", "a@example.com", "old")).unwrap();
+        let id = vault.save_current("A").unwrap().active_profile_id.unwrap();
+        let refreshed = fixture("a", "a@example.com", "new");
+        atomic_replace(&auth, &refreshed).unwrap();
+        assert!(vault.switch_to(&id).is_err());
+        assert_eq!(fs::read(&auth).unwrap(), refreshed);
+        let external = fixture("b", "b@example.com", "live");
+        atomic_replace(&auth, &external).unwrap();
+        vault.state.active_profile_id = None;
+        assert!(vault.switch_to(&id).is_err());
+        assert_eq!(fs::read(&auth).unwrap(), external);
+        vault.save_current("B").unwrap();
+        assert!(vault.switch_to(&id).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 

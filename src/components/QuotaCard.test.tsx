@@ -39,6 +39,20 @@ const callbacks = {
 afterEach(cleanup);
 
 describe("QuotaCard content layers", () => {
+  it("distinguishes missing data, zero and a previous local total", () => {
+    vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true })));
+    const props = { snapshot, preferences, providerCount: 1, compact: false, ...callbacks };
+    const view = render(<QuotaCard {...props} tokenUsageStatus="unavailable" />);
+    expect(view.getAllByText("暂无")).toHaveLength(2);
+    const total = { totalTokens: 12345, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0,
+      reasoningOutputTokens: 0, sessionCount: 1, updatedAt: snapshot.updatedAt! };
+    view.rerender(<QuotaCard {...props} tokenUsageStatus="unavailable" tokenUsage={total}
+      conversationTokenUsage={{ conversationId: "one", totalTokens: 0 }} />);
+    expect(view.getByText("上次统计")).not.toBeNull();
+    expect(view.getByText("12.3K")).not.toBeNull();
+    expect(view.container.querySelector(".token-current strong")?.textContent).toBe("0");
+  });
+
   it("keeps collapsed and expanded content mounted while the card reverses direction", () => {
     vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true })));
     const conversationTokenUsage = { conversationId: "thread-1", totalTokens: 12_345 };

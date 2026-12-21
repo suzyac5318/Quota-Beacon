@@ -1325,6 +1325,26 @@ pub fn run() {
                 account_login_task: Mutex::new(None),
                 account_login_root,
             });
+            // Desktop may refresh credentials or switch accounts outside this process.
+            if let Some(path) = codex::auth_path() {
+                let handle = app.handle().clone();
+                let revision = move || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let mut last = revision();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let next = revision();
+                        if next == last { continue; }
+                        let state = handle.state::<AppState>();
+                        let Ok(_guard) = state.account_switch_lock.try_lock() else { continue };
+                        last = next;
+                        state.account_generation.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(mut cache) = state.snapshot_cache.lock() { *cache = None; }
+                        let _ = publish_account_vault(&handle, state.inner());
+                        let _ = handle.emit_to("widget", "refresh-requested", "account-relogin");
+                    }
+                });
+            }
             let material_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(600)).await;

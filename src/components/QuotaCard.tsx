@@ -44,6 +44,8 @@ function localizedBackendMessage(message: string | null, language: Language): st
   if (!message) return null;
   if (language === "en") return message;
   const normalized = message.toLowerCase();
+  if (normalized.includes("quota service denied")) return "额度服务拒绝访问，将自动重试。";
+  if (normalized.includes("quota authorization")) return "额度授权未通过，正在等待 Codex 更新。";
   if (normalized.includes("sign in") || normalized.includes("login")) return "Codex 登录已失效，请重新登录。";
   if (normalized.includes("rate limited")) return "请求过于频繁，将稍后自动重试。";
   if (normalized.includes("network")) return "网络不可用，将自动重试。";
@@ -103,14 +105,14 @@ export const QuotaCard = memo(function QuotaCard({
           ? t.notSignedIn
           : t.unavailableStatus;
   const message = localizedBackendMessage(snapshot.message, language);
-  const compactTokenTotal = tokenUsageStatus === "ready" && tokenUsage
+  const compactTokenTotal = tokenUsage
     ? formatCompactTokens(tokenUsage.totalTokens)
-    : tokenUsageStatus === "loading" ? "…" : "--";
-  const tokenMetricLabel = tokenUsageStatus === "ready" && tokenUsage
-    ? t.tokenTotalAria(formatExactTokens(tokenUsage.totalTokens, language))
+    : tokenUsageStatus === "loading" ? "…" : t.noUsage;
+  const tokenMetricLabel = tokenUsage
+    ? (tokenUsageStatus === "unavailable" ? t.tokenStale + " · " : "") + t.tokenTotalAria(formatExactTokens(tokenUsage.totalTokens, language))
     : tokenUsageStatus === "loading" ? t.tokenLoading : t.tokenUnavailable;
   const compactConversationTotal = conversationTokenUsage.totalTokens === null
-    ? "null"
+    ? t.noUsage
     : formatCompactTokens(conversationTokenUsage.totalTokens);
   const conversationMetricLabel = conversationTokenUsage.totalTokens === null
     ? t.tokenCurrentWindowUnavailable
@@ -175,7 +177,7 @@ export const QuotaCard = memo(function QuotaCard({
                     <strong>{compactConversationTotal}</strong>
                   </div>
                   <div className="token-cumulative">
-                    <span>{t.tokenTotal}</span>
+                    <span>{tokenUsage && tokenUsageStatus === "unavailable" ? t.tokenStale : t.tokenTotal}</span>
                     <strong>{compactTokenTotal}</strong>
                   </div>
                   <small>{t.tokensUnit}</small>
