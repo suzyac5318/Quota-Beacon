@@ -68,10 +68,13 @@ async fn fetch_current_account_snapshots(state: &AppState) -> Vec<ProviderSnapsh
     for _ in 0..3 {
         let generation = state.account_generation.load(Ordering::SeqCst);
         let values = vec![codex::fetch_snapshot(&state.client).await];
+        // Check after acquiring the lock so an old request cannot repopulate
+        // a cache that was just cleared by an account switch.
+        let cache = state.snapshot_cache.lock();
         if !account_response_is_current(generation, &state.account_generation) {
             continue;
         }
-        if let Ok(mut cache) = state.snapshot_cache.lock() {
+        if let Ok(mut cache) = cache {
             *cache = Some((Instant::now(), values.clone()));
         }
         return values;
@@ -731,23 +734,72 @@ async fn switch_account(
 }
 
 fn codex_cli_candidates() -> Vec<PathBuf> {
-    let mut candidates = vec![
-        PathBuf::from("/Applications/Codex.app/Contents/Resources/codex"),
-        PathBuf::from("/Applications/Codex.app/Contents/MacOS/codex"),
+    let home = dirs::home_dir();
+    let mut candidates = Vec::new();
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = &home {
+        roots.push(home.join("Applications"));
+    }
+    for root in roots {
+        for bundle in ["ChatGPT.app", "Codex.app"] {
+            let contents = root.join(bundle).join("Contents");
+            candidates.extend([
+                contents.join("Resources/codex-cli/bin/codex"),
+                contents.join("Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+                contents.join("Resources/codex"),
+            ]);
+            if bundle == "Codex.app" {
+                candidates.push(contents.join("MacOS/codex"));
+            }
+        }
+    }
+    candidates.extend([
         PathBuf::from("/opt/homebrew/bin/codex"),
         PathBuf::from("/usr/local/bin/codex"),
-    ];
-    if let Some(home) = dirs::home_dir() {
+    ]);
+    if let Some(home) = home {
         candidates.push(home.join(".local/bin/codex"));
     }
     candidates
 }
 
+fn is_codex_executable(candidate: &Path) -> bool {
+    let Ok(meta) = candidate.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
 fn locate_codex_cli() -> PathBuf {
     codex_cli_candidates()
         .into_iter()
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_codex_executable(candidate))
         .unwrap_or_else(|| PathBuf::from("codex"))
+}
+
+#[test]
+fn codex_cli_prefers_bundled_launcher_and_keeps_legacy_paths() {
+    let candidates = codex_cli_candidates();
+    assert_eq!(
+        candidates[0],
+        Path::new("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
+    );
+    for path in [
+        "/Applications/ChatGPT.app/Contents/Resources/codex",
+        "/Applications/Codex.app/Contents/Resources/codex",
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+    ] {
+        assert!(candidates.contains(&PathBuf::from(path)));
+    }
 }
 
 fn cleanup_login_task(root: &Path, task_root: &Path) {

@@ -49,8 +49,12 @@ describe("QuotaCard content layers", () => {
     expect(view.getByText("当前窗口使用量")).not.toBeNull();
     expect(view.getByText("12.3K")).not.toBeNull();
 
+    view.rerender(<QuotaCard snapshot={snapshot} preferences={preferences} providerCount={1} compact {...callbacks} />);
+    expect(view.container.querySelector(".token-current strong")?.textContent).toBe("--");
+
     view.rerender(<QuotaCard snapshot={snapshot} preferences={preferences} providerCount={1} conversationTokenUsage={conversationTokenUsage} compact={false} {...callbacks} />);
 
+    expect(view.container.querySelector(".token-current strong")?.textContent).toBe("12.3K");
     expect(view.container.querySelector(".collapsed-content")).toBe(collapsed);
     expect(view.container.querySelector(".expanded-content")).toBe(expanded);
     expect(view.container.querySelector(".quota-card--compact")).toBeNull();

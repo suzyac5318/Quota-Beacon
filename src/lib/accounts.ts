@@ -136,7 +136,7 @@ export async function setAccountSwitcherExpanded(expanded: boolean, reducedMotio
   const generation = accountSizeAnimationGate.begin();
   const { getCurrentWindow, LogicalSize } = await import("@tauri-apps/api/window");
   const appWindow = getCurrentWindow();
-  const targetHeight = expanded ? 280 : 240;
+  const targetHeight = expanded ? 320 : 240;
   if (!accountSizeAnimationGate.isCurrent(generation)) return;
   if (reducedMotion) {
     await appWindow.setSize(new LogicalSize(320, targetHeight));

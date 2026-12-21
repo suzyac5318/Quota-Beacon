@@ -5,6 +5,7 @@ import { closePalettePreview, fetchSnapshots, fetchTokenUsage, getPreferences, l
 import { clampPercent, getPrimaryQuota } from "./lib/format";
 import { copy, nextLanguage, normalizeLanguage } from "./lib/i18n";
 import { DEFAULT_PALETTE_COLORS, normalizePaletteColors } from "./lib/quotaTheme";
+import { createRefresh } from "./lib/refresh";
 import { mergeSnapshots } from "./lib/snapshots";
 import type { ConversationTokenUsage, ProviderSnapshot, TokenUsageStatus, TokenUsageSummary, WidgetPreferences } from "./types";
 
@@ -30,7 +31,7 @@ export default function App() {
   const [conversationTokenUsage, setConversationTokenUsage] = useState<ConversationTokenUsage>({ conversationId: null, totalTokens: null });
   const [accountVault, setAccountVault] = useState<AccountVault | null>(null);
   const [accountActive, setAccountActive] = useState(false);
-  const failures = useRef(0);
+  const quotaRefresh = useMemo(() => createRefresh<ProviderSnapshot[]>(), []);
   const previousPrimary = useRef(new Map<string, number>());
   const consumptionTimers = useRef(new Map<string, number>());
   const paletteActive = useRef(false);
@@ -68,12 +69,9 @@ export default function App() {
     }, withHoverDelay ? COLLAPSE_DELAY_MS : 0);
   }, []);
 
-  const refresh = useCallback(async (force = false) => {
-    try {
-      const values = await fetchSnapshots(force);
-      const hasFailure = values.some((item) => item.status !== "ok");
-      if (hasFailure) failures.current += 1;
-      else failures.current = 0;
+  const refresh = useCallback((force = false) => quotaRefresh.run(
+    () => fetchSnapshots(force),
+    (values) => {
       for (const item of values) {
         const nextPrimary = getPrimaryQuota(item)?.window.remainingPercent;
         const previous = previousPrimary.current.get(item.provider);
@@ -90,13 +88,13 @@ export default function App() {
         if (nextPrimary !== undefined) previousPrimary.current.set(item.provider, nextPrimary);
       }
       setSnapshots((current) => mergeSnapshots(current, values));
-    } catch {
-      failures.current += 1;
+    },
+    () => {
       setSnapshots((current) => current.length > 0
         ? current.map((item) => ({ ...item, status: "stale", message: "Refresh failed. Please try again later." }))
         : [{ provider: "codex", displayName: "CODEX", plan: null, shortWindow: null, weeklyWindow: null, resetCredits: null, resetCreditExpiresAt: [], updatedAt: new Date().toISOString(), status: "unavailable", message: "Quota is temporarily unavailable. It will retry automatically." }]);
-    }
-  }, []);
+    },
+  ), [quotaRefresh]);
 
   const refreshTokenUsage = useCallback(async () => {
     try {
@@ -128,8 +126,8 @@ export default function App() {
     };
     void refresh(true);
     void loadPreferences();
-    return () => { cancelled = true; for (const timer of consumptionTimers.current.values()) window.clearTimeout(timer); consumptionTimers.current.clear(); };
-  }, [refresh]);
+    return () => { cancelled = true; quotaRefresh.invalidate(); for (const timer of consumptionTimers.current.values()) window.clearTimeout(timer); consumptionTimers.current.clear(); };
+  }, [quotaRefresh, refresh]);
 
   useEffect(() => {
     let cancelled = false;
@@ -173,15 +171,20 @@ export default function App() {
         if (!hoveredRef.current) scheduleCollapse(false);
       },
       onSwitched: () => {
+        quotaRefresh.invalidate();
         previousPrimary.current.clear();
+        for (const timer of consumptionTimers.current.values()) window.clearTimeout(timer);
+        consumptionTimers.current.clear();
+        setConsumingProviders(new Set());
         setSnapshots([]);
-        setOperationError(language === "en" ? "Account switched. Refreshing quota…" : "账号已切换，正在刷新额度…");
-        void refresh(true).then(() => setOperationError(null));
+        const refreshing = language === "en" ? "Account switched. Refreshing quota…" : "账号已切换，正在刷新额度…";
+        setOperationError(refreshing);
+        void refresh(true).then(() => setOperationError(message => message === refreshing ? null : message));
       },
       onError: setOperationError,
     }).then((unlisten) => { if (cancelled) unlisten(); else cleanup = unlisten; });
     return () => { cancelled = true; cleanup(); };
-  }, [clearWidgetMotionTimers, language, refresh, scheduleCollapse]);
+  }, [clearWidgetMotionTimers, language, quotaRefresh, refresh, scheduleCollapse]);
 
   useEffect(() => {
     let cancelled = false;
@@ -256,7 +259,8 @@ export default function App() {
     return current;
   })();
   const activePaletteColors = paletteDraft ?? preferences.paletteColors;
-  const accountThemePercent = current?.shortWindow ? clampPercent(current.shortWindow.remainingPercent) : null;
+  const accountQuota = current && getPrimaryQuota(current);
+  const accountThemePercent = accountQuota ? clampPercent(accountQuota.window.remainingPercent) : null;
   const accountWindowTheme = useMemo<AccountWindowTheme>(() => ({
     percent: accountThemePercent,
     colors: [...activePaletteColors],

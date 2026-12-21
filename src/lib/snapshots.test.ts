@@ -34,3 +34,9 @@ describe("snapshot failure handling", () => {
     expect(mergeSnapshots([{ ...success, status: "stale" }], [{ ...success, shortWindow: { ...success.shortWindow!, remainingPercent: 88 } }])[0].shortWindow?.remainingPercent).toBe(88);
   });
 });
+
+it("retains weekly-only quota with the original timestamp during an outage", () => {
+  const weekly = { ...success, shortWindow: null };
+  const [result] = mergeSnapshots([weekly], [{ ...weekly, weeklyWindow: null, status: "unavailable" }]);
+  expect(result).toEqual({ ...weekly, status: "stale" });
+});

@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   getAccountVault: vi.fn(),
   getAccountWeeklyQuotas: vi.fn(),
   beginAccountLogin: vi.fn(),
+  cancelAccountLogin: vi.fn(),
   pollAccountLogin: vi.fn(),
   accountHandlers: null as null | {
     onOpened?: (theme: { percent: number | null; colors: string[] }) => void;
@@ -39,6 +40,7 @@ vi.mock("../lib/accounts", async (importOriginal) => {
     getAccountVault: mocks.getAccountVault,
     getAccountWeeklyQuotas: mocks.getAccountWeeklyQuotas,
     beginAccountLogin: mocks.beginAccountLogin,
+    cancelAccountLogin: mocks.cancelAccountLogin,
     pollAccountLogin: mocks.pollAccountLogin,
     listenAccountEvents: vi.fn(async (handlers: {
       onOpened?: (theme: { percent: number | null; colors: string[] }) => void;
@@ -65,6 +67,7 @@ describe("AccountSwitcher", () => {
     mocks.getAccountVault.mockReset().mockResolvedValue(vault);
     mocks.getAccountWeeklyQuotas.mockReset().mockResolvedValue([]);
     mocks.beginAccountLogin.mockReset().mockResolvedValue({ taskId: "login-task", status: "running", message: null });
+    mocks.cancelAccountLogin.mockReset().mockResolvedValue(undefined);
     mocks.pollAccountLogin.mockReset().mockResolvedValue({ taskId: "login-task", status: "running", message: null });
   });
 
@@ -204,5 +207,37 @@ describe("AccountSwitcher", () => {
     act(() => dismiss?.());
     expect(view.getByText("后续错误")).not.toBeNull();
     timeoutSpy.mockRestore();
+  });
+
+  it("blocks conflicting operations and allows a failed cancellation to be retried", async () => {
+    mocks.cancelAccountLogin.mockRejectedValueOnce(new Error("cancel failed"));
+    const view = render(<AccountSwitcher />);
+    await view.findByText("个人号");
+    fireEvent.click(view.getByLabelText("添加账号"));
+    const input = view.getByLabelText("账号名称");
+    fireEvent.change(input, { target: { value: "新账号" } });
+    fireEvent.submit(input.closest("form")!);
+    const cancel = await view.findByRole("button", { name: "取消登录" });
+    for (const name of ["切换", "重命名", "删除"]) {
+      expect(view.getAllByRole("button", { name }).every(button => (button as HTMLButtonElement).disabled)).toBe(true);
+    }
+    fireEvent.submit(input.closest("form")!);
+    expect(mocks.beginAccountLogin).toHaveBeenCalledTimes(1);
+    fireEvent.click(cancel);
+    await view.findByText(/cancel failed/);
+    fireEvent.click(cancel);
+    await waitFor(() => expect(view.queryByText("取消登录")).toBeNull());
+    expect(view.queryByRole("status")).toBeNull();
+    expect((view.getByText("切换") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("exposes cancellation immediately when reauthenticating an expired profile", async () => {
+    mocks.getAccountVault.mockResolvedValue({
+      ...vault, profiles: [{ ...vault.profiles[1], credentialStatus: "invalid" }],
+    });
+    const view = render(<AccountSwitcher />);
+    fireEvent.click(await view.findByRole("button", { name: "重新登录" }));
+    await view.findByRole("button", { name: "取消登录" });
+    expect(mocks.beginAccountLogin).toHaveBeenCalledWith("工作号", "two");
   });
 });

@@ -44,14 +44,16 @@ if (explicitSubject) {
   const usableBase = base && !/^0+$/.test(base);
   try {
     let range;
+    const policyStart = identity.commitPolicyStart;
+    if (!policyStart) {
+      fail("PRODUCT_LINE.json is missing commitPolicyStart.");
+    }
+    git("merge-base", "--is-ancestor", policyStart, head);
     if (!usableBase) {
-      range = head;
+      // GitHub sends a zero before-SHA on a branch's first push.
+      // Earlier commits predate the product-line naming convention.
+      range = `${policyStart}^..${head}`;
     } else {
-      const policyStart = identity.commitPolicyStart;
-      if (!policyStart) {
-        fail("PRODUCT_LINE.json is missing commitPolicyStart.");
-      }
-      git("merge-base", "--is-ancestor", policyStart, head);
       try {
         git("merge-base", "--is-ancestor", policyStart, base);
         range = `${base}..${head}`;

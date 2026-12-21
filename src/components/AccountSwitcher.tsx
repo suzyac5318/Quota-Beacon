@@ -35,6 +35,9 @@ export function AccountSwitcher() {
   const [weeklyQuotas, setWeeklyQuotas] = useState<Map<string, AccountWeeklyQuota>>(() => new Map());
   const [windowTheme, setWindowTheme] = useState<AccountWindowTheme | null>(null);
   const [windowOpen, setWindowOpen] = useState(false);
+  const loginRunning = login?.status === "running";
+  const expanded = addOpen || Boolean(notice);
+  const controlsBusy = busy !== null || loginRunning;
   const noticeSequence = useRef(0);
   const loginRef = useRef<AccountLoginStatus | null>(null);
   const t = useMemo(() => accountCopy(language), [language]);
@@ -45,12 +48,22 @@ export function AccountSwitcher() {
   }, []);
 
   useEffect(() => {
-    void getPreferences().then((value) => setLanguage(normalizeLanguage(value.language)));
-    void getAccountVault().then(setVault).catch((error) => showNotice(String(error)));
     let cancelled = false;
+    let receivedVault = false;
+    void getPreferences().then((value) => {
+      if (!cancelled) setLanguage(normalizeLanguage(value.language));
+    }).catch(() => { /* Keep the default language if settings are unavailable. */ });
+    void getAccountVault().then(value => {
+      if (!cancelled && !receivedVault) setVault(value);
+    }).catch(error => {
+      if (!cancelled && !receivedVault) showNotice(String(error));
+    });
     let cleanup = () => {};
     void listenAccountEvents({
-      onVault: setVault,
+      onVault: (value) => {
+        receivedVault = true;
+        if (!cancelled) setVault(value);
+      },
       onSwitched: () => showNotice(t.switched, "success"),
       onOpened: (theme) => {
         const loginRunning = loginRef.current?.status === "running";
@@ -70,7 +83,8 @@ export function AccountSwitcher() {
       },
       onThemeChanged: setWindowTheme,
       onError: (message) => showNotice(message),
-    }).then((unlisten) => { if (cancelled) unlisten(); else cleanup = unlisten; });
+    }).then((unlisten) => { if (cancelled) unlisten(); else cleanup = unlisten; })
+      .catch(error => { if (!cancelled) showNotice(String(error)); });
     return () => { cancelled = true; cleanup(); };
   }, [showNotice, t.browser, t.switched]);
 
@@ -109,11 +123,12 @@ export function AccountSwitcher() {
   }, [quotaScope, windowOpen]);
 
   useEffect(() => {
-    void setAccountSwitcherExpanded(addOpen || Boolean(notice), reducedMotion);
-  }, [addOpen, notice, reducedMotion]);
+    void setAccountSwitcherExpanded(expanded, reducedMotion)
+      .catch(error => showNotice(String(error)));
+  }, [expanded, reducedMotion, showNotice]);
 
   useEffect(() => {
-    if (!login || login.status !== "running") return;
+    if (!login || login.status !== "running" || busy === "cancel") return;
     let disposed = false;
     let timer: number | null = null;
     let inFlight = false;
@@ -123,12 +138,12 @@ export function AccountSwitcher() {
       try {
         const status = await pollAccountLogin(login.taskId);
         if (disposed) return;
-        setLogin(status);
+        if (status.status !== "running") setLogin(status);
         if (status.status === "completed") {
           setAlias("");
           setAddOpen(false);
           setNotice(null);
-          void getAccountVault().then(setVault);
+          void getAccountVault().then(setVault).catch(error => showNotice(String(error)));
         } else if (status.status === "failed") {
           showNotice(status.message ?? "Codex login failed.");
         } else {
@@ -148,7 +163,21 @@ export function AccountSwitcher() {
       disposed = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [login, showNotice]);
+  }, [busy, login, showNotice]);
+
+  const cancelLogin = async () => {
+    if (!loginRunning || busy !== null) return;
+    setBusy("cancel");
+    try {
+      await cancelAccountLogin(login.taskId);
+      setLogin(null);
+      setNotice(null);
+    } catch (error) {
+      showNotice(String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const run = useCallback(async (key: string, action: () => Promise<AccountVault>) => {
     setBusy(key);
@@ -163,7 +192,8 @@ export function AccountSwitcher() {
   }, [showNotice]);
 
   const beginLogin = useCallback(async (replaceProfileId: string | null = null) => {
-    if (!alias.trim() && !replaceProfileId) return;
+    if (controlsBusy || (!alias.trim() && !replaceProfileId)) return;
+    setAddOpen(true);
     setBusy(replaceProfileId ?? "login");
     showNotice(t.browser, "info");
     try {
@@ -175,7 +205,7 @@ export function AccountSwitcher() {
     } finally {
       setBusy(null);
     }
-  }, [alias, showNotice, t.browser, vault?.profiles]);
+  }, [alias, controlsBusy, showNotice, t.browser, vault?.profiles]);
 
   const close = () => void closeAccountSwitcher().catch((error) => showNotice(String(error)));
 
@@ -188,7 +218,7 @@ export function AccountSwitcher() {
       <header className="account-switcher__header">
         <div><strong>{t.title}</strong><small>macOS Keychain</small></div>
         <div className="account-switcher__header-actions">
-          <button type="button" onClick={() => { setAddOpen((value) => !value); setNotice(null); }} aria-label={t.add} aria-expanded={addOpen}><Plus /></button>
+          <button type="button" disabled={controlsBusy} onClick={() => { setAddOpen((value) => !value); setNotice(null); }} aria-label={t.add} aria-expanded={addOpen}><Plus /></button>
           <button type="button" onClick={close} aria-label={t.close}><X /></button>
         </div>
       </header>
@@ -216,14 +246,14 @@ export function AccountSwitcher() {
               <span className="account-row__quota" title={quota?.message ?? undefined}>{credentialBlocked ? credentialMessage : quota?.remainingPercent != null ? `${t.weekly} ${Math.round(quota.remainingPercent)}%` : t.quotaUnavailable}</span>
             </div>
             {profile.isActive ? <span className="account-row__current">{t.current}</span> : (
-              <button type="button" className="account-row__switch" disabled={busy !== null || credentialBlocked} onClick={() => void run(profile.id, async () => { await switchAccount(profile.id); return getAccountVault(); })}>{t.switch}</button>
+              <button type="button" className="account-row__switch" disabled={controlsBusy || credentialBlocked} onClick={() => void run(profile.id, async () => { await switchAccount(profile.id); return getAccountVault(); })}>{t.switch}</button>
             )}
-            {needsLogin ? <button type="button" className="account-icon-button" onClick={() => void beginLogin(profile.id)} aria-label={t.invalid}><SignIn /></button> : null}
-            <button type="button" className="account-icon-button" onClick={() => {
+            {needsLogin ? <button type="button" className="account-icon-button" disabled={controlsBusy} onClick={() => void beginLogin(profile.id)} aria-label={t.invalid}><SignIn /></button> : null}
+            <button type="button" className="account-icon-button" disabled={controlsBusy} onClick={() => {
               const next = window.prompt(t.alias, profile.alias);
               if (next) void run(`rename-${profile.id}`, () => renameAccount(profile.id, next));
             }} aria-label={t.rename}><PencilSimple /></button>
-            <button type="button" className="account-icon-button" disabled={profile.isActive} onClick={() => {
+            <button type="button" className="account-icon-button" disabled={controlsBusy || profile.isActive} onClick={() => {
               if (window.confirm(`${t.remove} “${profile.alias}”?`)) void run(`delete-${profile.id}`, () => deleteAccount(profile.id));
             }} aria-label={t.remove}><Trash /></button>
           </article>
@@ -234,11 +264,11 @@ export function AccountSwitcher() {
 
       {addOpen ? (
         <form className="account-add" onSubmit={(event) => { event.preventDefault(); void beginLogin(); }}>
-          <label><span>{t.alias}</span><input value={alias} maxLength={32} autoFocus onChange={(event) => setAlias(event.target.value)} /></label>
+          <label><span>{t.alias}</span><input disabled={controlsBusy} value={alias} maxLength={32} autoFocus onChange={(event) => setAlias(event.target.value)} /></label>
           <div>
-            {vault?.hasCurrentLogin && !vault.currentLoginSaved ? <button type="button" disabled={!alias.trim() || busy !== null} onClick={() => void run("save", () => saveCurrentAccount(alias))}>{t.saveCurrent}</button> : null}
-            <button type="submit" disabled={!alias.trim() || busy !== null || login?.status === "running"}>{t.add}</button>
-            {login?.status === "running" ? <button type="button" onClick={() => void cancelAccountLogin(login.taskId).then(() => setLogin(null))}>{t.cancel}</button> : null}
+            {vault?.hasCurrentLogin && !vault.currentLoginSaved ? <button type="button" disabled={!alias.trim() || controlsBusy} onClick={() => void run("save", () => saveCurrentAccount(alias))}>{t.saveCurrent}</button> : null}
+            <button type="submit" disabled={!alias.trim() || controlsBusy}>{t.add}</button>
+            {login?.status === "running" ? <button type="button" disabled={busy !== null} onClick={() => void cancelLogin()}>{t.cancel}</button> : null}
           </div>
         </form>
       ) : null}

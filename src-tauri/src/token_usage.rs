@@ -57,10 +57,14 @@ fn collect_jsonl_files(directory: &Path, files: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        // Do not follow nested links into unrelated directories or cycles.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if kind.is_dir() {
             collect_jsonl_files(&path, files);
-        } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+        } else if kind.is_file() && path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
             files.push(path);
         }
     }
@@ -267,6 +271,24 @@ mod tests {
 
         assert_eq!(usage.session_id, "fallback");
         assert_eq!(usage.total_tokens, 42);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_nested_links_and_non_session_files() {
+        use std::os::unix::fs::symlink;
+
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(home.join("other.jsonl"), SESSION_LOG).unwrap();
+        symlink(&sessions, sessions.join("cycle")).unwrap();
+        symlink(home.join("other.jsonl"), sessions.join("link.jsonl")).unwrap();
+        fs::write(sessions.join("notes.txt"), SESSION_LOG).unwrap();
+        let mut paths = Vec::new();
+        super::collect_jsonl_files(&sessions, &mut paths);
+        fs::remove_dir_all(home).unwrap();
+        assert!(paths.is_empty());
     }
 
     #[test]

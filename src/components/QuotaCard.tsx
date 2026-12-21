@@ -116,7 +116,7 @@ export const QuotaCard = memo(function QuotaCard({
     ? t.tokenTotalAria(formatExactTokens(tokenUsage.totalTokens, language))
     : tokenUsageStatus === "loading" ? t.tokenLoading : t.tokenUnavailable;
   const compactConversationTotal = conversationTokenUsage.totalTokens === null
-    ? "null"
+    ? "--"
     : formatCompactTokens(conversationTokenUsage.totalTokens);
   const conversationMetricLabel = conversationTokenUsage.totalTokens === null
     ? t.tokenCurrentWindowUnavailable
