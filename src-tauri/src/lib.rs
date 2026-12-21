@@ -37,6 +37,7 @@ struct AppState {
     snapshot_cache_path: PathBuf,
     account_quota_cache: Mutex<HashMap<String, (u64, Instant, AccountWeeklyQuota)>>,
     account_generation: AtomicU64,
+    observed_login: Mutex<Option<std::time::SystemTime>>,
     token_usage_cache: Arc<Mutex<token_usage::TokenUsageCache>>,
     palette_generation: AtomicU64,
     account_vault: Mutex<account_vault::AccountVault>,
@@ -525,6 +526,17 @@ fn delete_account(
     Ok(view)
 }
 
+fn login_revision() -> Option<std::time::SystemTime> {
+    std::fs::metadata(codex::auth_path()?).ok()?.modified().ok()
+}
+
+// An explicit switch already notifies the widget. Only notify again if Desktop
+// writes a different revision, including a subsequent sign-out or token refresh.
+fn observe_login(last: &Mutex<Option<std::time::SystemTime>>, next: Option<std::time::SystemTime>) -> bool {
+    let Ok(mut previous) = last.lock() else { return true };
+    std::mem::replace(&mut *previous, next) != next
+}
+
 async fn switch_account_internal(
     profile_id: &str,
     app: &AppHandle,
@@ -539,6 +551,7 @@ async fn switch_account_internal(
         .lock()
         .map_err(|_| "Account storage is busy.".to_string())?
         .switch_to(profile_id)?;
+    observe_login(&state.observed_login, login_revision());
     state.account_generation.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut cache) = state.snapshot_cache.lock() {
         *cache = None;
@@ -722,6 +735,7 @@ fn poll_account_login(
                     cache.remove(profile_id);
                 }
                 if view.active_profile_id.as_deref() == Some(profile_id) {
+                    observe_login(&state.observed_login, login_revision());
                     if let Ok(mut cache) = state.snapshot_cache.lock() {
                         *cache = None;
                     }
@@ -1318,6 +1332,7 @@ pub fn run() {
                 snapshot_cache_path,
                 account_quota_cache: Mutex::new(HashMap::new()),
                 account_generation: AtomicU64::new(0),
+                observed_login: Mutex::new(login_revision()),
                 token_usage_cache: Arc::clone(&token_usage_cache),
                 palette_generation: AtomicU64::new(0),
                 account_vault: Mutex::new(account_vault::AccountVault::load(accounts_root)),
@@ -1326,18 +1341,14 @@ pub fn run() {
                 account_login_root,
             });
             // Desktop may refresh credentials or switch accounts outside this process.
-            if let Some(path) = codex::auth_path() {
+            if codex::auth_path().is_some() {
                 let handle = app.handle().clone();
-                let revision = move || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                let mut last = revision();
                 tauri::async_runtime::spawn(async move {
                     loop {
                         tokio::time::sleep(Duration::from_secs(2)).await;
-                        let next = revision();
-                        if next == last { continue; }
                         let state = handle.state::<AppState>();
                         let Ok(_guard) = state.account_switch_lock.try_lock() else { continue };
-                        last = next;
+                        if !observe_login(&state.observed_login, login_revision()) { continue; }
                         state.account_generation.fetch_add(1, Ordering::SeqCst);
                         if let Ok(mut cache) = state.snapshot_cache.lock() { *cache = None; }
                         let _ = publish_account_vault(&handle, state.inner());
@@ -1536,6 +1547,17 @@ mod account_quota_tests {
         assert_eq!(decode_persisted_snapshots(&raw, "request-account-a").len(), 1);
         assert!(decode_persisted_snapshots(&raw, "current-account-b").is_empty());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switch_notification_suppresses_only_the_same_login_revision() {
+        let last = Mutex::new(None);
+        let switched = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        assert!(observe_login(&last, Some(switched)));
+        assert!(!observe_login(&last, Some(switched)));
+        assert!(observe_login(&last, Some(switched + Duration::from_millis(1))));
+        assert!(observe_login(&last, None));
+        assert!(!observe_login(&last, None));
     }
 
     #[test]

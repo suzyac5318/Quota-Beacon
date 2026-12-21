@@ -87,7 +87,7 @@ export const copy = {
     temporarilyUnavailable: "Unavailable",
     noUsage: "N/A", tokenStale: "Last total",
     tokenLoading: "Counting local Token history",
-    tokenCurrentWindow: "Current window usage",
+    tokenCurrentWindow: "Current window",
     tokenCurrentWindowAria: (tokens: string) => `Current window usage ${tokens} Tokens`,
     tokenCurrentWindowUnavailable: "Current window Token data unavailable",
     tokenTotal: "Device total",

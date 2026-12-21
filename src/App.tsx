@@ -15,7 +15,7 @@ const TOKEN_USAGE_REFRESH_INTERVAL_MS = 60_000;
 const HOVER_LIFT_MS = 36;
 const COLLAPSE_DELAY_MS = 120;
 const COLLAPSE_MORPH_MS = 280;
-type RefreshMode = "auto" | "manual";
+type RefreshMode = "auto" | "manual" | "after-switch";
 
 function reportOperationError(message: string, error?: unknown) {
   console.warn(message, error);
@@ -102,7 +102,7 @@ export default function App() {
     const revision = accountRevision.current;
     const request = (async () => {
       try {
-        const values = await fetchSnapshots(true);
+        const values = await fetchSnapshots(mode !== "after-switch");
         if (revision !== accountRevision.current) return;
         const hasFailure = values.some((item) => item.status !== "ok");
         const schedule = nextRefreshSchedule(failures.current, hasFailure, !hasSuccessfulRefresh.current);
@@ -167,7 +167,7 @@ export default function App() {
   }, []);
 
   const refreshAfterAccountSwitch = useCallback(async () => {
-    accountRevision.current += 1;
+    const revision = ++accountRevision.current;
     previousPrimary.current.clear();
     failures.current = 0;
     hasSuccessfulRefresh.current = false;
@@ -177,8 +177,11 @@ export default function App() {
       await previousRequest.catch(() => undefined);
       if (refreshInFlight.current === previousRequest) refreshInFlight.current = null;
     }
+    if (revision !== accountRevision.current) return;
     nextAutoRefreshAt.current = 0;
-    await refresh("manual");
+    // The desktop request may have already retried for the new identity.
+    // get_snapshots checks the active account before reusing its recent result.
+    await refresh(previousRequest ? "after-switch" : "manual");
   }, [refresh]);
 
   useEffect(() => {
@@ -456,7 +459,25 @@ export default function App() {
     });
   }, [accountWindowTheme, clearWidgetMotionTimers]);
 
-  if (!displayed) return <div className="loading-card" aria-label={t.loadingQuota}><span /><span /><span /></div>;
+  const accountAlias = accountVault?.profiles.find((profile) => profile.isActive)?.alias;
+  if (!displayed) {
+    return (
+      <main className={compact ? "loading-card quota-card--compact" : "loading-card"}
+        onMouseEnter={() => handleHover(true)} onMouseLeave={() => handleHover(false)}
+        onMouseDown={(event) => { if (event.button === 0) void startDragging(); }}>
+        {!compact && (
+          <button className="account-chip" type="button" onClick={handleAccount}
+            onMouseDown={(event) => event.stopPropagation()} aria-label={accountAlias ?? "CODEX"}>
+            <span>{accountAlias ?? "CODEX"}</span><small>▾</small>
+          </button>
+        )}
+        <div className="quota-sync" role="status" aria-label={t.loadingQuota}>
+          <div aria-hidden="true"><i /><i /><i /></div>
+          {!compact && <strong>{t.loadingQuota}</strong>}
+        </div>
+      </main>
+    );
+  }
 
   return (
     <QuotaCard
@@ -474,7 +495,7 @@ export default function App() {
       isConsuming={consumingProviders.has(current.provider)}
       palettePreviewActive={palettePercent !== null}
       onPalettePreview={handlePalettePreview}
-      accountAlias={accountVault?.profiles.find((profile) => profile.isActive)?.alias ?? null}
+      accountAlias={accountAlias ?? null}
       onAccount={handleAccount}
       tokenUsage={tokenUsage}
       tokenUsageStatus={tokenUsageStatus}

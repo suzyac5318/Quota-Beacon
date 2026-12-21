@@ -44,6 +44,8 @@ function localizedBackendMessage(message: string | null, language: Language): st
   if (!message) return null;
   if (language === "en") return message;
   const normalized = message.toLowerCase();
+  if (normalized.includes("refresh failed")) return "刷新失败，请稍后重试。";
+  if (normalized.includes("temporarily unavailable")) return copy[language].errorUnavailable;
   if (normalized.includes("quota service denied")) return "额度服务拒绝访问，将自动重试。";
   if (normalized.includes("quota authorization")) return "额度授权未通过，正在等待 Codex 更新。";
   if (normalized.includes("sign in") || normalized.includes("login")) return "Codex 登录已失效，请重新登录。";
@@ -154,7 +156,7 @@ export const QuotaCard = memo(function QuotaCard({
                 <span>{accountAlias ?? snapshot.displayName}</span>
                 <small>· {snapshot.plan ?? t.accountFallback} ▾</small>
               </button>
-              {snapshot.status !== "stale" ? <p className="updated">{weeklyOnly ? t.weeklyRemaining : t.shortRemaining}</p> : null}
+              {available && primary !== null ? <p className="updated">{weeklyOnly ? t.weeklyRemaining : t.shortRemaining}</p> : null}
             </div>
             {!preferences.locked ? (
               <nav className="card-actions" aria-label={t.controls} onMouseDown={(event) => event.stopPropagation()}>

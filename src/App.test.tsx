@@ -166,6 +166,9 @@ describe("quota refresh coordination", () => {
 
     act(() => accountHarness.handlers?.onSwitched?.());
     await waitFor(() => expect(view.container.querySelector(".loading-card")).not.toBeNull());
+    expect(view.getByText("正在读取额度")).not.toBeNull();
+    expect(view.queryByText("74")).toBeNull();
+    expect(view.getByRole("button", { name: "CODEX" })).not.toBeNull();
     expect(fetchSnapshots).toHaveBeenCalledTimes(2);
 
     await act(async () => resolveNext([nextSnapshot]));
@@ -173,7 +176,7 @@ describe("quota refresh coordination", () => {
     view.unmount();
   });
 
-  it("queues a forced refresh after an active account relogin", async () => {
+  it("waits for the pending request before checking the active account cache after relogin", async () => {
     let resolveInitial!: (value: ProviderSnapshot[]) => void;
     const refreshedSnapshot = { ...snapshot, shortWindow: { ...snapshot.shortWindow!, remainingPercent: 63 } };
     vi.mocked(fetchSnapshots)
@@ -189,7 +192,26 @@ describe("quota refresh coordination", () => {
 
     await act(async () => resolveInitial([snapshot]));
     await waitFor(() => expect(fetchSnapshots).toHaveBeenCalledTimes(2));
+    expect(fetchSnapshots).toHaveBeenLastCalledWith(false);
     await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("63"));
+    view.unmount();
+  });
+
+  it("coalesces rapid switches while old quota is pending", async () => {
+    let finish!: (values: ProviderSnapshot[]) => void;
+    vi.mocked(fetchSnapshots)
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce([{ ...snapshot, shortWindow: { ...snapshot.shortWindow!, remainingPercent: 17 } }]);
+    const view = render(<App />);
+    await waitFor(() => expect(accountHarness.handlers).not.toBeNull());
+    act(() => {
+      accountHarness.handlers?.onSwitched?.();
+      accountHarness.handlers?.onSwitched?.();
+    });
+    await act(async () => finish([snapshot]));
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("17"));
+    expect(fetchSnapshots).toHaveBeenCalledTimes(2);
+    expect(view.queryByText("74")).toBeNull();
     view.unmount();
   });
 
