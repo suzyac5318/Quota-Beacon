@@ -125,6 +125,11 @@ button, input { font: inherit; }
 .quota-card--stale .collapsed-unavailable { color: #8f9094; }
 .quota-card--signed_out .collapsed-unavailable { color: #5f6f95; }
 .expanded-content { --inset: 27px; padding: 24px var(--inset); font-variant-numeric: tabular-nums; }
+/* Windows can expose fewer CSS pixels than the logical 320px window.
+   Scale only the expanded layer, leaving the native clip and orb unchanged. */
+@media (min-width: 121px) and (min-height: 121px) {
+  .expanded-content { zoom: min(1, tan(atan2(100vmin, 320px))); }
+}
 .quota-card--compact .expanded-content { pointer-events: none; }
 .card-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; cursor: move; }
 .account-heading { display: grid; min-width: 0; justify-items: start; }
@@ -183,7 +188,7 @@ button, input { font: inherit; }
 .progress span::after { content: ""; position: absolute; z-index: 2; top: 50%; right: 0; width: 2px; height: 2px; border-radius: 50%; background: rgba(255,255,255,.18); box-shadow: 0 0 7px 4px rgba(255,255,255,.82), 0 0 16px 8px rgba(255,255,255,.42); transform: translate(50%, -50%); }
 .reset-time { position: absolute; inset: 189px var(--inset) auto; font-size: 12px; line-height: 17px; font-weight: 400; }
 
-.card-footer { position: absolute; inset: 218px var(--inset) auto; display: flex; align-items: flex-end; justify-content: space-between; gap: 6px; }
+.card-footer { position: absolute; inset: auto var(--inset) 23px; display: flex; align-items: flex-end; justify-content: space-between; gap: 6px; }
 .weekly-metric p { font-size: 12px; line-height: 17px; font-weight: 400; }
 .weekly-metric strong { display: flex; align-items: baseline; margin: 1px 0 0 -1px; color: var(--card-foreground, #17191f); font-size: 31px; font-weight: 600; line-height: 35px; letter-spacing: -.035em; }
 .weekly-metric strong small { margin-left: 3px; font-size: 15px; line-height: 1; font-weight: 600; letter-spacing: 0; }
