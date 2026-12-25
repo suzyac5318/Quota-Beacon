@@ -145,7 +145,10 @@ button, input { font: inherit; }
 .provider-switcher__button:hover { color: #17191f; background: rgba(255,255,255,.48); }
 .provider-switcher__button:active { transform: scale(.92); }
 .provider-switcher__button--active { color: #17191f; background: rgba(255,255,255,.88); box-shadow: 0 1px 4px rgba(23,36,55,.14); }
-.provider-switcher__button svg { width: 13px; height: 13px; display: block; }
+.provider-switcher__button svg { width: 14px; height: 14px; display: block; }
+.provider-switcher__icon--antigravity { filter: saturate(.25) opacity(.76); transition: filter 160ms ease; }
+.provider-switcher__button:hover .provider-switcher__icon--antigravity,
+.provider-switcher__button--active .provider-switcher__icon--antigravity { filter: none; }
 .quota-reveal, .expanded-primary { opacity: 1; filter: blur(0); transform: translateY(0); transition: opacity 180ms ease, transform 180ms ease, filter 180ms ease; will-change: opacity, transform, filter; }
 .expanded-primary { transition-duration: 150ms; }
 .quota-card:not(.quota-card--compact) .expanded-primary { transition-delay: 130ms; }
@@ -378,7 +381,7 @@ button, input { font: inherit; }
 
 @media (prefers-reduced-motion: reduce) {
   .aurora, .quota-sync i, .usage-indicator--active i { animation: none; }
-  .provider-mark img, .provider-switcher__button, .palette-range::-webkit-slider-thumb, .palette-editor__actions button, .account-chip, .account-switcher button, .account-switcher__form-shell, .quota-card, .collapsed-content, .quota-reveal, .expanded-primary, .palette-preview, .palette-editor, .palette-swatch { transition: none; animation: none; }
+  .provider-mark img, .provider-switcher__button, .provider-switcher__icon--antigravity, .palette-range::-webkit-slider-thumb, .palette-editor__actions button, .account-chip, .account-switcher button, .account-switcher__form-shell, .quota-card, .collapsed-content, .quota-reveal, .expanded-primary, .palette-preview, .palette-editor, .palette-swatch { transition: none; animation: none; }
   .progress span { transition: none; }
 }
 @media (prefers-reduced-transparency: reduce) {

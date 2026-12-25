@@ -1,3 +1,4 @@
+import { useId } from "react";
 import type { Language, ProviderId } from "../types";
 import { copy, normalizeLanguage } from "../lib/i18n";
 
@@ -19,13 +20,45 @@ function CodexIcon() {
   );
 }
 
+const ANTIGRAVITY_PATH =
+  "M12 2.9 C9.45 2.9 7.85 5.15 6.85 9.2 C5.9 13.05 4.85 16.75 2.85 19.35 C2.15 20.25 2.8 21.35 3.9 21.15 C5.85 20.8 7.55 18.8 8.9 16.35 C9.95 14.45 10.85 13.45 12 13.45 C13.15 13.45 14.05 14.45 15.1 16.35 C16.45 18.8 18.15 20.8 20.1 21.15 C21.2 21.35 21.85 20.25 21.15 19.35 C19.15 16.75 18.1 13.05 17.15 9.2 C16.15 5.15 14.55 2.9 12 2.9 Z";
+
 function AntigravityIcon() {
+  const uid = useId();
+  const clipId = `${uid}-agy-clip`;
+  const greenId = `${uid}-agy-green`;
+  const yellowId = `${uid}-agy-yellow`;
+  const redId = `${uid}-agy-red`;
   return (
-    <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-      <path
-        d="M8 1.6C8.65 1.6 9.18 2.02 9.48 2.74L13.55 12.66C13.83 13.34 13.33 14.08 12.6 14.08C12.16 14.08 11.78 13.81 11.61 13.4L10.35 10.38C9.64 9.7 8.86 9.35 8 9.35C7.14 9.35 6.36 9.7 5.65 10.38L4.39 13.4C4.22 13.81 3.84 14.08 3.4 14.08C2.67 14.08 2.17 13.34 2.45 12.66L6.52 2.74C6.82 2.02 7.35 1.6 8 1.6ZM8 5.22L6.68 8.46C7.11 8.27 7.55 8.18 8 8.18C8.45 8.18 8.89 8.27 9.32 8.46L8 5.22Z"
-        fill="currentColor"
-      />
+    <svg
+      className="provider-switcher__icon--antigravity"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <defs>
+        <clipPath id={clipId}>
+          <path d={ANTIGRAVITY_PATH} />
+        </clipPath>
+        <radialGradient id={greenId} cx="28%" cy="46%" r="48%">
+          <stop offset="0%" stopColor="#34A853" stopOpacity="1" />
+          <stop offset="100%" stopColor="#34A853" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={yellowId} cx="44%" cy="18%" r="40%">
+          <stop offset="0%" stopColor="#FBBC05" stopOpacity="1" />
+          <stop offset="100%" stopColor="#FBBC05" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={redId} cx="63%" cy="22%" r="42%">
+          <stop offset="0%" stopColor="#EA4335" stopOpacity="1" />
+          <stop offset="100%" stopColor="#EA4335" stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      <g clipPath={`url(#${clipId})`}>
+        <rect width="24" height="24" fill="#3B82F6" />
+        <rect width="24" height="24" fill={`url(#${greenId})`} />
+        <rect width="24" height="24" fill={`url(#${yellowId})`} />
+        <rect width="24" height="24" fill={`url(#${redId})`} />
+      </g>
     </svg>
   );
 }
