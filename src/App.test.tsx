@@ -3,7 +3,7 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { fetchSnapshots, getPreferences } from "./lib/bridge";
+import { fetchAntigravitySnapshot, fetchSnapshots, getPreferences, updatePreferences } from "./lib/bridge";
 import type { ProviderSnapshot, WidgetPreferences } from "./types";
 
 const preferences: WidgetPreferences = {
@@ -28,6 +28,33 @@ const snapshot: ProviderSnapshot = {
   message: null,
 };
 
+const antigravitySnapshot: ProviderSnapshot = {
+  provider: "antigravity",
+  displayName: "ANTIGRAVITY",
+  plan: "AI",
+  shortWindow: { remainingPercent: 75, resetsAt: null, windowSeconds: 18_000 },
+  weeklyWindow: { remainingPercent: 87, resetsAt: null, windowSeconds: 604_800 },
+  resetCredits: null,
+  resetCreditExpiresAt: [],
+  modelPools: [
+    {
+      id: "gemini-models",
+      name: "Gemini Models",
+      shortWindow: { remainingPercent: 90, resetsAt: null, windowSeconds: 18_000 },
+      weeklyWindow: { remainingPercent: 97, resetsAt: null, windowSeconds: 604_800 },
+    },
+    {
+      id: "claude-and-gpt-models",
+      name: "Claude and GPT models",
+      shortWindow: { remainingPercent: 75, resetsAt: null, windowSeconds: 18_000 },
+      weeklyWindow: { remainingPercent: 87, resetsAt: null, windowSeconds: 604_800 },
+    },
+  ],
+  updatedAt: new Date().toISOString(),
+  status: "ok",
+  message: null,
+};
+
 const accountHarness = vi.hoisted(() => ({
   handlers: null as null | { onSwitched?: () => void; onClosed?: () => void; onError?: (message: string) => void },
   desktopHandlers: null as null | { onRefresh: (mode: "auto" | "manual" | "account-relogin") => void; onFocusLost: () => void },
@@ -46,6 +73,8 @@ vi.mock("./lib/accounts", () => ({
 
 vi.mock("./lib/bridge", () => ({
   closePalettePreview: vi.fn(async () => {}),
+  fetchAntigravitySnapshot: vi.fn(async () => antigravitySnapshot),
+  fetchCachedAntigravitySnapshot: vi.fn(async () => null),
   fetchCachedSnapshots: vi.fn(async () => []),
   fetchSnapshots: vi.fn(),
   fetchTokenUsage: vi.fn(async () => ({
@@ -76,6 +105,7 @@ describe("quota refresh coordination", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(getPreferences).mockResolvedValue(preferences);
+    vi.mocked(fetchAntigravitySnapshot).mockResolvedValue(antigravitySnapshot);
     accountHarness.handlers = null;
     accountHarness.desktopHandlers = null;
   });
@@ -221,7 +251,7 @@ describe("quota refresh coordination", () => {
     const view = render(<App />);
     await waitFor(() => expect(view.getAllByText("74")).toHaveLength(2));
 
-    const accountButton = view.getByRole("button", { name: /CODEX/i });
+    const accountButton = view.getByRole("button", { name: "CODEX · PRO" });
     fireEvent.click(accountButton);
     await waitFor(() => expect(openAccountSwitcher).toHaveBeenCalledTimes(1));
     expect(openAccountSwitcher).toHaveBeenCalledWith({ percent: 74, colors: preferences.paletteColors });
@@ -237,7 +267,7 @@ describe("quota refresh coordination", () => {
     await waitFor(() => expect(view.getAllByText("74")).toHaveLength(2));
     await waitFor(() => expect(accountHarness.desktopHandlers).not.toBeNull());
 
-    fireEvent.click(view.getByRole("button", { name: /CODEX/i }));
+    fireEvent.click(view.getByRole("button", { name: "CODEX · PRO" }));
     await waitFor(() => expect(accountHarness.handlers).not.toBeNull());
     act(() => accountHarness.desktopHandlers?.onFocusLost());
     await waitFor(() => expect(closeAccountSwitcher).toHaveBeenCalledTimes(1));
@@ -250,10 +280,49 @@ describe("quota refresh coordination", () => {
     const view = render(<App />);
     await waitFor(() => expect(view.getAllByText("74")).toHaveLength(2));
 
-    fireEvent.click(view.getByRole("button", { name: /CODEX/i }));
+    fireEvent.click(view.getByRole("button", { name: "CODEX · PRO" }));
     await waitFor(() => expect(openAccountSwitcher).toHaveBeenCalledTimes(1));
     fireEvent.pointerDown(view.getByRole("progressbar"));
     await waitFor(() => expect(closeAccountSwitcher).toHaveBeenCalledTimes(1));
+    view.unmount();
+  });
+
+  it("switches between Codex and Antigravity via the top dual-icon pill and persists the selection", async () => {
+    vi.mocked(fetchSnapshots).mockResolvedValue([snapshot]);
+    const view = render(<App />);
+    await waitFor(() => expect(view.getAllByText("74")).toHaveLength(2));
+
+    const antigravityButton = view.getByRole("button", { name: "切换到反重力" });
+    fireEvent.click(antigravityButton);
+
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("75"));
+    expect(view.getByText("Gemini")).not.toBeNull();
+    expect(view.getByText("Claude / GPT")).not.toBeNull();
+    expect(updatePreferences).toHaveBeenCalledWith(expect.objectContaining({ pinnedProvider: "antigravity" }));
+
+    const codexButton = view.getByRole("button", { name: "切换到 Codex" });
+    fireEvent.click(codexButton);
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("74"));
+    expect(updatePreferences).toHaveBeenCalledWith(expect.objectContaining({ pinnedProvider: "codex" }));
+    view.unmount();
+  });
+
+  it("shows loading state instead of an error while initial Antigravity fetch is still in flight", async () => {
+    let resolveAgy!: (value: ProviderSnapshot) => void;
+    vi.mocked(fetchSnapshots).mockResolvedValue([snapshot]);
+    vi.mocked(fetchAntigravitySnapshot).mockReturnValueOnce(new Promise<ProviderSnapshot>((resolve) => {
+      resolveAgy = resolve;
+    }));
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("74"));
+
+    fireEvent.click(view.getByRole("button", { name: "切换到反重力" }));
+    expect(view.getByRole("status", { name: "正在读取额度" })).not.toBeNull();
+    expect(view.queryByText("暂时无法读取")).toBeNull();
+
+    await act(async () => resolveAgy(antigravitySnapshot));
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("75"));
     view.unmount();
   });
 });

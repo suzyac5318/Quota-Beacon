@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ProviderSwitcher } from "./components/ProviderSwitcher";
 import { QuotaCard } from "./components/QuotaCard";
 import { closeAccountSwitcher, getAccountVault, listenAccountEvents, openAccountSwitcher, updateAccountSwitcherTheme, type AccountVault, type AccountWindowTheme } from "./lib/accounts";
-import { closePalettePreview, fetchCachedSnapshots, fetchSnapshots, fetchTokenUsage, getPreferences, listenDesktopEvents, listenPalettePreview, openPalettePreview, setAlwaysOnTop, setWidgetClip, setWidgetExpanded, startDragging, syncWidgetCssScale, updatePreferences } from "./lib/bridge";
+import { closePalettePreview, fetchAntigravitySnapshot, fetchCachedAntigravitySnapshot, fetchCachedSnapshots, fetchSnapshots, fetchTokenUsage, getPreferences, listenDesktopEvents, listenPalettePreview, openPalettePreview, setAlwaysOnTop, setWidgetClip, setWidgetExpanded, startDragging, syncWidgetCssScale, updatePreferences } from "./lib/bridge";
 import { clampPercent, getPrimaryQuota } from "./lib/format";
 import { copy, nextLanguage, normalizeLanguage } from "./lib/i18n";
 import { DEFAULT_PALETTE_COLORS, normalizePaletteColors } from "./lib/quotaTheme";
 import { nextRefreshSchedule } from "./lib/refreshPolicy";
 import { mergeSnapshots } from "./lib/snapshots";
-import type { ConversationTokenUsage, ProviderSnapshot, TokenUsageStatus, TokenUsageSummary, WidgetPreferences } from "./types";
+import type { ConversationTokenUsage, ProviderId, ProviderSnapshot, TokenUsageStatus, TokenUsageSummary, WidgetPreferences } from "./types";
 
 const DEFAULT_PREFS: WidgetPreferences = { locked: false, alwaysOnTop: true, pinnedProvider: null, autoRotateSeconds: 12, language: "zh-CN", paletteColors: [...DEFAULT_PALETTE_COLORS] };
 const REFRESH_SCHEDULER_INTERVAL_MS = 1_000;
+const ANTIGRAVITY_REFRESH_INTERVAL_MS = 90_000;
+const ANTIGRAVITY_FAILURE_DELAYS_MS = [5_000, 15_000, 30_000] as const;
 const TOKEN_USAGE_REFRESH_INTERVAL_MS = 60_000;
 const HOVER_LIFT_MS = 36;
 const COLLAPSE_DELAY_MS = 120;
@@ -23,6 +26,9 @@ function reportOperationError(message: string, error?: unknown) {
 
 export default function App() {
   const [snapshots, setSnapshots] = useState<ProviderSnapshot[]>([]);
+  const [antigravitySnapshot, setAntigravitySnapshot] = useState<ProviderSnapshot | null>(null);
+  const [antigravityLoading, setAntigravityLoading] = useState(false);
+  const [selectedProvider, setSelectedProvider] = useState<ProviderId>("codex");
   const [preferences, setPreferences] = useState(DEFAULT_PREFS);
   const [activeIndex, setActiveIndex] = useState(0);
   const [hovered, setHovered] = useState(false);
@@ -39,6 +45,9 @@ export default function App() {
   const hasSuccessfulRefresh = useRef(false);
   const nextAutoRefreshAt = useRef(0);
   const refreshInFlight = useRef<Promise<void> | null>(null);
+  const nextAntigravityRefreshAt = useRef(0);
+  const antigravityFailures = useRef(0);
+  const antigravityInFlight = useRef<Promise<void> | null>(null);
   const previousPrimary = useRef(new Map<string, number>());
   const consumptionTimers = useRef(new Map<string, number>());
   const paletteActive = useRef(false);
@@ -142,6 +151,71 @@ export default function App() {
     return request;
   }, []);
 
+  const applyAntigravitySnapshot = useCallback((value: ProviderSnapshot) => {
+    const isFailure = value.status !== "ok";
+    if (!isFailure) {
+      antigravityFailures.current = 0;
+      nextAntigravityRefreshAt.current = Date.now() + ANTIGRAVITY_REFRESH_INTERVAL_MS;
+    } else {
+      const index = Math.min(antigravityFailures.current, ANTIGRAVITY_FAILURE_DELAYS_MS.length - 1);
+      antigravityFailures.current = Math.min(antigravityFailures.current + 1, ANTIGRAVITY_FAILURE_DELAYS_MS.length);
+      nextAntigravityRefreshAt.current = Date.now() + ANTIGRAVITY_FAILURE_DELAYS_MS[index];
+    }
+    const nextPrimary = getPrimaryQuota(value)?.window.remainingPercent;
+    const previous = previousPrimary.current.get(value.provider);
+    if (nextPrimary !== undefined && previous !== undefined && nextPrimary < previous) {
+      setConsumingProviders((current) => new Set(current).add(value.provider));
+      const oldTimer = consumptionTimers.current.get(value.provider);
+      if (oldTimer !== undefined) window.clearTimeout(oldTimer);
+      const timer = window.setTimeout(() => {
+        setConsumingProviders((current) => { const next = new Set(current); next.delete(value.provider); return next; });
+        consumptionTimers.current.delete(value.provider);
+      }, 5 * 60_000);
+      consumptionTimers.current.set(value.provider, timer);
+    }
+    if (nextPrimary !== undefined) previousPrimary.current.set(value.provider, nextPrimary);
+    setAntigravitySnapshot((current) => mergeSnapshots(current ? [current] : [], [value])[0] ?? value);
+  }, []);
+
+  const refreshAntigravity = useCallback((mode: "auto" | "manual" = "auto"): Promise<void> => {
+    if (antigravityInFlight.current) return antigravityInFlight.current;
+    if (mode === "auto" && Date.now() < nextAntigravityRefreshAt.current) return Promise.resolve();
+
+    setAntigravityLoading(true);
+    const request = (async () => {
+      try {
+        const value = await fetchAntigravitySnapshot(mode === "manual");
+        applyAntigravitySnapshot(value);
+      } catch {
+        const index = Math.min(antigravityFailures.current, ANTIGRAVITY_FAILURE_DELAYS_MS.length - 1);
+        antigravityFailures.current = Math.min(antigravityFailures.current + 1, ANTIGRAVITY_FAILURE_DELAYS_MS.length);
+        nextAntigravityRefreshAt.current = Date.now() + ANTIGRAVITY_FAILURE_DELAYS_MS[index];
+        setAntigravitySnapshot((current) => current && (current.shortWindow || current.weeklyWindow)
+          ? { ...current, status: "stale", message: "Refresh failed. Please try again later." }
+          : {
+              provider: "antigravity",
+              displayName: "ANTIGRAVITY",
+              plan: null,
+              shortWindow: null,
+              weeklyWindow: null,
+              resetCredits: null,
+              resetCreditExpiresAt: [],
+              modelPools: [],
+              updatedAt: new Date().toISOString(),
+              status: "unavailable",
+              message: "Antigravity quota is temporarily unavailable. It will retry automatically.",
+            });
+      } finally {
+        setAntigravityLoading(false);
+      }
+    })();
+    antigravityInFlight.current = request;
+    void request.finally(() => {
+      if (antigravityInFlight.current === request) antigravityInFlight.current = null;
+    });
+    return request;
+  }, [applyAntigravitySnapshot]);
+
   const tokenScanPending = useRef(false);
   const tokenRetry = useRef<number | null>(null);
   const refreshTokenUsage = useCallback(async () => {
@@ -192,7 +266,11 @@ export default function App() {
         try {
           const value = await getPreferences();
           if (!cancelled) {
-            setPreferences({ ...DEFAULT_PREFS, ...value, language: normalizeLanguage(value.language), paletteColors: normalizePaletteColors(value.paletteColors) });
+            const normalized = { ...DEFAULT_PREFS, ...value, language: normalizeLanguage(value.language), paletteColors: normalizePaletteColors(value.paletteColors) };
+            setPreferences(normalized);
+            if (normalized.pinnedProvider === "antigravity" || normalized.pinnedProvider === "codex") {
+              setSelectedProvider(normalized.pinnedProvider);
+            }
           }
           return;
         } catch (error) {
@@ -207,11 +285,17 @@ export default function App() {
         setSnapshots((current) => current.length > 0 ? mergeSnapshots(values, current) : values);
       }
     }).catch(() => undefined);
+    void fetchCachedAntigravitySnapshot().then((value) => {
+      if (!cancelled && value) {
+        setAntigravitySnapshot((current) => current ? mergeSnapshots([value], [current])[0] : value);
+      }
+    }).catch(() => undefined);
     void refresh("manual");
+    void refreshAntigravity("auto");
     void getAccountVault().then(setAccountVault).catch(() => undefined);
     void loadPreferences();
     return () => { cancelled = true; for (const timer of consumptionTimers.current.values()) window.clearTimeout(timer); consumptionTimers.current.clear(); };
-  }, [refresh]);
+  }, [refresh, refreshAntigravity]);
 
   useEffect(() => {
     let cancelled = false;
@@ -272,13 +356,20 @@ export default function App() {
     let cancelled = false;
     let cleanup: () => void = () => {};
     void listenDesktopEvents({
-      onPreferences: (value) => { setPreferences({ ...DEFAULT_PREFS, ...value, language: normalizeLanguage(value.language), paletteColors: normalizePaletteColors(value.paletteColors) }); },
+      onPreferences: (value) => {
+        const normalized = { ...DEFAULT_PREFS, ...value, language: normalizeLanguage(value.language), paletteColors: normalizePaletteColors(value.paletteColors) };
+        setPreferences(normalized);
+        if (normalized.pinnedProvider === "antigravity" || normalized.pinnedProvider === "codex") {
+          setSelectedProvider(normalized.pinnedProvider);
+        }
+      },
       onRefresh: (mode) => {
         if (mode === "account-relogin") {
           void refreshAfterAccountSwitch();
           return;
         }
         void refresh(mode);
+        if (mode === "manual") void refreshAntigravity("manual");
       },
       onFocusLost: () => {
         hoveredRef.current = false;
@@ -304,16 +395,20 @@ export default function App() {
         scheduleCollapse(false);
       },
       onConversationTokenUsage: setConversationTokenUsage,
+      onAntigravitySnapshot: applyAntigravitySnapshot,
     }).then((value) => {
       if (cancelled) value(); else cleanup = value;
     }).catch((error) => reportOperationError("Desktop event listener failed to start.", error));
     return () => { cancelled = true; cleanup(); };
-  }, [refresh, scheduleCollapse]);
+  }, [applyAntigravitySnapshot, refresh, refreshAfterAccountSwitch, refreshAntigravity, scheduleCollapse]);
 
   useEffect(() => {
-    const id = window.setInterval(() => void refresh("auto"), REFRESH_SCHEDULER_INTERVAL_MS);
+    const id = window.setInterval(() => {
+      void refresh("auto");
+      void refreshAntigravity("auto");
+    }, REFRESH_SCHEDULER_INTERVAL_MS);
     return () => window.clearInterval(id);
-  }, [refresh]);
+  }, [refresh, refreshAntigravity]);
 
   useEffect(() => {
     tokenRetry.current = null;
@@ -336,15 +431,13 @@ export default function App() {
     };
   }, [refresh]);
 
-  useEffect(() => {
-    if (hovered || preferences.pinnedProvider || snapshots.length < 2) return;
-    const id = window.setInterval(() => setActiveIndex((value) => (value + 1) % snapshots.length), preferences.autoRotateSeconds * 1000);
-    return () => window.clearInterval(id);
-  }, [hovered, preferences.autoRotateSeconds, preferences.pinnedProvider, snapshots.length]);
-
-  const current = preferences.pinnedProvider
-    ? snapshots.find((item) => item.provider === preferences.pinnedProvider) ?? snapshots[0]
-    : snapshots[activeIndex % Math.max(1, snapshots.length)];
+  const codexCurrent = snapshots.find((item) => item.provider === "codex") ?? snapshots[activeIndex % Math.max(1, snapshots.length)];
+  const antigravityPendingInitial = selectedProvider === "antigravity"
+    && antigravityLoading
+    && !(antigravitySnapshot?.shortWindow || antigravitySnapshot?.weeklyWindow);
+  const current = selectedProvider === "antigravity"
+    ? (antigravityPendingInitial ? undefined : antigravitySnapshot ?? undefined)
+    : codexCurrent;
   const displayed = (() => {
     if (!current || palettePercent === null) return current;
     const primary = getPrimaryQuota(current);
@@ -369,6 +462,25 @@ export default function App() {
     setPreferences(next);
     void updatePreferences(next).catch((error) => { setPreferences(previous); reportOperationError("Settings could not be saved. Previous state restored.", error); });
   }, [preferences]);
+
+  const handleSelectProvider = useCallback((provider: ProviderId) => {
+    if (provider === selectedProvider) return;
+    setSelectedProvider(provider);
+    if (provider === "antigravity" && accountActive.current && !accountClosing.current) {
+      accountClosing.current = true;
+      if (!accountOpening.current) {
+        void closeAccountSwitcher().catch((error) => {
+          accountClosing.current = false;
+          reportOperationError("Unable to close account manager.", error);
+        });
+      }
+    }
+    if (provider === "antigravity") {
+      const needsImmediateRefresh = !antigravitySnapshot || antigravitySnapshot.status !== "ok";
+      void refreshAntigravity(needsImmediateRefresh ? "manual" : "auto");
+    }
+    savePreferences({ ...preferences, pinnedProvider: provider });
+  }, [antigravitySnapshot, preferences, refreshAntigravity, savePreferences, selectedProvider]);
 
   const handleHover = useCallback((value: boolean) => {
     hoveredRef.current = value;
@@ -466,10 +578,21 @@ export default function App() {
         onMouseEnter={() => handleHover(true)} onMouseLeave={() => handleHover(false)}
         onMouseDown={(event) => { if (event.button === 0) void startDragging(); }}>
         {!compact && (
-          <button className="account-chip" type="button" onClick={handleAccount}
-            onMouseDown={(event) => event.stopPropagation()} aria-label={accountAlias ?? "CODEX"}>
-            <span>{accountAlias ?? "CODEX"}</span><small>▾</small>
-          </button>
+          <div className="loading-card__header">
+            {selectedProvider === "antigravity" ? (
+              <div className="account-chip account-chip--static" aria-label="ANTIGRAVITY">
+                <span>AGY</span>
+              </div>
+            ) : (
+              <button className="account-chip" type="button" onClick={handleAccount}
+                onMouseDown={(event) => event.stopPropagation()} aria-label={accountAlias ?? "CODEX"}>
+                <span>{accountAlias ?? "CODEX"}</span><small>▾</small>
+              </button>
+            )}
+            {!preferences.locked && (
+              <ProviderSwitcher activeProvider={selectedProvider} onSelect={handleSelectProvider} language={language} />
+            )}
+          </div>
         )}
         <div className="quota-sync" role="status" aria-label={t.loadingQuota}>
           <div aria-hidden="true"><i /><i /><i /></div>
@@ -483,20 +606,22 @@ export default function App() {
     <QuotaCard
       snapshot={displayed}
       preferences={preferences}
-      providerCount={snapshots.length}
-      onPrevious={() => setActiveIndex((value) => (value - 1 + snapshots.length) % snapshots.length)}
-      onNext={() => setActiveIndex((value) => (value + 1) % snapshots.length)}
-      onTogglePin={() => savePreferences({ ...preferences, pinnedProvider: preferences.pinnedProvider ? null : current.provider })}
+      providerCount={2}
+      activeProvider={selectedProvider}
+      onSelectProvider={handleSelectProvider}
+      onPrevious={() => setActiveIndex((value) => (value - 1 + Math.max(1, snapshots.length)) % Math.max(1, snapshots.length))}
+      onNext={() => setActiveIndex((value) => (value + 1) % Math.max(1, snapshots.length))}
+      onTogglePin={() => savePreferences({ ...preferences, pinnedProvider: preferences.pinnedProvider ? null : displayed.provider })}
       onLanguage={() => savePreferences({ ...preferences, language: nextLanguage(language) })}
       onLock={() => { void setAlwaysOnTop(!preferences.alwaysOnTop).then((value) => setPreferences({ ...DEFAULT_PREFS, ...value, language: normalizeLanguage(value.language) })).catch((error) => reportOperationError("Always-on-top toggle failed.", error)); }}
       onDrag={() => startDragging()}
       onHover={handleHover}
-      onRefresh={() => refresh("manual")}
-      isConsuming={consumingProviders.has(current.provider)}
+      onRefresh={() => selectedProvider === "antigravity" ? refreshAntigravity("manual") : refresh("manual")}
+      isConsuming={consumingProviders.has(displayed.provider)}
       palettePreviewActive={palettePercent !== null}
       onPalettePreview={handlePalettePreview}
       accountAlias={accountAlias ?? null}
-      onAccount={handleAccount}
+      onAccount={selectedProvider === "antigravity" ? undefined : handleAccount}
       tokenUsage={tokenUsage}
       tokenUsageStatus={tokenUsageStatus}
       conversationTokenUsage={conversationTokenUsage}

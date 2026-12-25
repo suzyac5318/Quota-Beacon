@@ -128,4 +128,86 @@ describe("QuotaCard content layers", () => {
     expect(progress.getAttribute("aria-valuenow")).toBe("86");
     expect(view.queryByText(/^本周剩余 · 至/)).toBeNull();
   });
+
+  it("renders the top dual-icon switcher without legacy up/down arrows and blocks drag propagation", () => {
+    const onSelectProvider = vi.fn();
+    const onDrag = vi.fn();
+    const view = render(
+      <QuotaCard
+        snapshot={snapshot}
+        preferences={preferences}
+        providerCount={2}
+        activeProvider="codex"
+        onSelectProvider={onSelectProvider}
+        {...callbacks}
+        onDrag={onDrag}
+      />,
+    );
+
+    expect(view.queryByRole("button", { name: "上一个服务" })).toBeNull();
+    expect(view.queryByRole("button", { name: "下一个服务" })).toBeNull();
+
+    const codexBtn = view.getByRole("button", { name: "切换到 Codex" });
+    const agyBtn = view.getByRole("button", { name: "切换到反重力" });
+    expect(codexBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(agyBtn.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.mouseDown(agyBtn, { button: 0 });
+    fireEvent.click(agyBtn);
+    expect(onSelectProvider).toHaveBeenCalledWith("antigravity");
+    expect(onDrag).not.toHaveBeenCalled();
+  });
+
+  it("renders Antigravity model pools without Codex token stats or account picker", () => {
+    const agySnapshot: ProviderSnapshot = {
+      provider: "antigravity",
+      displayName: "ANTIGRAVITY",
+      plan: "AI",
+      shortWindow: { remainingPercent: 75, resetsAt: null, windowSeconds: 18_000 },
+      weeklyWindow: { remainingPercent: 87, resetsAt: null, windowSeconds: 604_800 },
+      resetCredits: null,
+      modelPools: [
+        {
+          id: "gemini-models",
+          name: "Gemini Models",
+          shortWindow: { remainingPercent: 90, resetsAt: "2026-12-25T09:05:17Z", windowSeconds: 18_000 },
+          weeklyWindow: { remainingPercent: 97, resetsAt: "2026-12-27T01:23:00Z", windowSeconds: 604_800 },
+        },
+        {
+          id: "claude-and-gpt-models",
+          name: "Claude and GPT models",
+          shortWindow: { remainingPercent: 75, resetsAt: "2026-12-25T09:24:29Z", windowSeconds: 18_000 },
+          weeklyWindow: { remainingPercent: 87, resetsAt: "2027-01-01T04:24:29Z", windowSeconds: 604_800 },
+        },
+      ],
+      updatedAt: "2026-12-25T05:00:00Z",
+      status: "ok",
+      message: null,
+    };
+
+    const view = render(
+      <QuotaCard
+        snapshot={agySnapshot}
+        preferences={preferences}
+        providerCount={2}
+        activeProvider="antigravity"
+        onSelectProvider={vi.fn()}
+        {...callbacks}
+      />,
+    );
+
+    expect(view.getByText("5 小时剩余")).not.toBeNull();
+    expect(view.queryByText("5 小时最低剩余")).toBeNull();
+    expect(view.queryByText("本周最低")).toBeNull();
+    expect(view.getByText("Claude 5h")).not.toBeNull();
+    expect(view.getByText("Gemini 周剩余")).not.toBeNull();
+    expect(view.getByText("Claude 周剩余")).not.toBeNull();
+    expect(view.getByText("Gemini")).not.toBeNull();
+    expect(view.getByText("Claude / GPT")).not.toBeNull();
+    expect(view.getByText("周 12/27 重置")).not.toBeNull();
+    expect(view.getByText("周 1/1 重置")).not.toBeNull();
+    expect(view.queryByText("当前窗口使用量")).toBeNull();
+    expect(view.queryByText(/重置机会/)).toBeNull();
+    expect(view.queryByRole("button", { name: /ANTIGRAVITY/i })).toBeNull();
+  });
 });

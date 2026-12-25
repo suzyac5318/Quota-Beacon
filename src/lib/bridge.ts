@@ -27,6 +27,33 @@ const mockSnapshot: ProviderSnapshot = {
   message: null,
 };
 
+const mockAntigravitySnapshot: ProviderSnapshot = {
+  provider: "antigravity",
+  displayName: "ANTIGRAVITY",
+  plan: "AI",
+  shortWindow: { remainingPercent: 75, resetsAt: new Date(Date.now() + 263 * 60_000).toISOString(), windowSeconds: 18_000 },
+  weeklyWindow: { remainingPercent: 87, resetsAt: new Date(Date.now() + 6.9 * 86_400_000).toISOString(), windowSeconds: 604_800 },
+  resetCredits: null,
+  resetCreditExpiresAt: [],
+  modelPools: [
+    {
+      id: "gemini-models",
+      name: "Gemini Models",
+      shortWindow: { remainingPercent: 90, resetsAt: new Date(Date.now() + 244 * 60_000).toISOString(), windowSeconds: 18_000 },
+      weeklyWindow: { remainingPercent: 97, resetsAt: new Date(Date.now() + 1.8 * 86_400_000).toISOString(), windowSeconds: 604_800 },
+    },
+    {
+      id: "claude-and-gpt-models",
+      name: "Claude and GPT models",
+      shortWindow: { remainingPercent: 75, resetsAt: new Date(Date.now() + 263 * 60_000).toISOString(), windowSeconds: 18_000 },
+      weeklyWindow: { remainingPercent: 87, resetsAt: new Date(Date.now() + 6.9 * 86_400_000).toISOString(), windowSeconds: 604_800 },
+    },
+  ],
+  updatedAt: new Date().toISOString(),
+  status: "ok",
+  message: null,
+};
+
 const mockTokenUsage: TokenUsageSummary = {
   inputTokens: 12_328_760,
   cachedInputTokens: 8_102_400,
@@ -49,6 +76,18 @@ export async function fetchCachedSnapshots(): Promise<ProviderSnapshot[]> {
   if (!isTauri()) return [];
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<ProviderSnapshot[]>("get_cached_snapshots");
+}
+
+export async function fetchAntigravitySnapshot(force = false): Promise<ProviderSnapshot> {
+  if (!isTauri()) return mockAntigravitySnapshot;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ProviderSnapshot>("get_antigravity_snapshot", { force });
+}
+
+export async function fetchCachedAntigravitySnapshot(): Promise<ProviderSnapshot | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ProviderSnapshot | null>("get_cached_antigravity_snapshot");
 }
 
 export async function fetchTokenUsage(): Promise<TokenUsageSummary> {
@@ -211,6 +250,7 @@ export async function listenDesktopEvents(handlers: {
   onRefresh: (mode: RefreshRequestMode) => void;
   onFocusLost: () => void;
   onConversationTokenUsage: (value: ConversationTokenUsage) => void;
+  onAntigravitySnapshot?: (value: ProviderSnapshot) => void;
 }): Promise<() => void> {
   if (!isTauri()) return () => undefined;
   const { listen } = await import("@tauri-apps/api/event");
@@ -220,5 +260,6 @@ export async function listenDesktopEvents(handlers: {
   });
   const unlistenFocusLost = await listen("widget-focus-lost", handlers.onFocusLost);
   const unlistenConversationTokenUsage = await listen<ConversationTokenUsage>("conversation-token-usage", (event) => handlers.onConversationTokenUsage(event.payload));
-  return () => { unlistenPreferences(); unlistenRefresh(); unlistenFocusLost(); unlistenConversationTokenUsage(); };
+  const unlistenAntigravity = await listen<ProviderSnapshot>("antigravity-snapshot-updated", (event) => handlers.onAntigravitySnapshot?.(event.payload));
+  return () => { unlistenPreferences(); unlistenRefresh(); unlistenFocusLost(); unlistenConversationTokenUsage(); unlistenAntigravity(); };
 }

@@ -1,11 +1,20 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageWindow {
     pub remaining_percent: f64,
     pub resets_at: Option<String>,
     pub window_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPoolQuota {
+    pub id: String,
+    pub name: String,
+    pub short_window: Option<UsageWindow>,
+    pub weekly_window: Option<UsageWindow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +27,8 @@ pub struct ProviderSnapshot {
     pub weekly_window: Option<UsageWindow>,
     pub reset_credits: Option<u64>,
     pub reset_credit_expires_at: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_pools: Vec<ModelPoolQuota>,
     pub updated_at: String,
     pub status: String,
     pub message: Option<String>,
@@ -52,19 +63,24 @@ pub struct AccountWeeklyQuota {
 }
 
 impl ProviderSnapshot {
-    pub fn failure(status: &str, message: &str) -> Self {
+    pub fn failure_for(provider: &str, display_name: &str, status: &str, message: &str) -> Self {
         Self {
-            provider: "codex".into(),
-            display_name: "CODEX".into(),
+            provider: provider.into(),
+            display_name: display_name.into(),
             plan: None,
             short_window: None,
             weekly_window: None,
             reset_credits: None,
             reset_credit_expires_at: Vec::new(),
+            model_pools: Vec::new(),
             updated_at: chrono::Utc::now().to_rfc3339(),
             status: status.into(),
             message: Some(message.into()),
         }
+    }
+
+    pub fn failure(status: &str, message: &str) -> Self {
+        Self::failure_for("codex", "CODEX", status, message)
     }
 }
 
@@ -115,7 +131,7 @@ impl Default for WidgetPreferences {
 impl WidgetPreferences {
     pub fn normalized(mut self) -> Self {
         self.auto_rotate_seconds = self.auto_rotate_seconds.clamp(5, 300);
-        if self.pinned_provider.as_deref() != Some("codex") {
+        if !matches!(self.pinned_provider.as_deref(), Some("codex") | Some("antigravity")) {
             self.pinned_provider = None;
         }
         if self.language != "en" && self.language != "zh-CN" {

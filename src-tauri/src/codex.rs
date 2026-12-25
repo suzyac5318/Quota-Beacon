@@ -514,6 +514,7 @@ async fn fetch_snapshot_with_auth(client: &reqwest::Client, auth: Auth) -> Provi
         weekly_window,
         reset_credits,
         reset_credit_expires_at,
+        model_pools: Vec::new(),
         updated_at: chrono::Utc::now().to_rfc3339(),
         status: "ok".into(),
         message: None,

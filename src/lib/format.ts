@@ -67,6 +67,22 @@ export function needsFastRefresh(snapshot: ProviderSnapshot, now = new Date()): 
   return remaining > -5 * 60_000 && remaining <= 15 * 60_000;
 }
 
+export function formatCompactResetTime(value: string | null, now = new Date(), language: Language = "zh-CN"): string {
+  const t = copy[normalizeLanguage(language)];
+  if (!value) return t.dateUnknown;
+  const target = new Date(value);
+  if (Number.isNaN(target.getTime())) return t.dateUnknown;
+  const delta = target.getTime() - now.getTime();
+  if (delta <= 0) return t.resetUpdating;
+  const minutes = Math.ceil(delta / 60_000);
+  if (minutes < 60) return t.compactResetMinutes(minutes);
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours < 24) return t.compactResetHours(hours, rest);
+  const days = Math.floor(hours / 24);
+  return t.compactResetDays(days, hours % 24);
+}
+
 export function formatResetDate(value: string | null, language: Language = "zh-CN"): string {
   const t = copy[normalizeLanguage(language)];
   if (!value) return t.dateUnknown;

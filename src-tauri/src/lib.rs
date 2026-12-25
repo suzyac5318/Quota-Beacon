@@ -1,4 +1,5 @@
 mod account_vault;
+mod antigravity;
 mod codex;
 mod codex_overlay;
 mod models;
@@ -35,6 +36,9 @@ struct AppState {
     fetch_lock: tokio::sync::Mutex<()>,
     snapshot_cache: Mutex<Option<(Instant, Option<String>, Vec<ProviderSnapshot>)>>,
     snapshot_cache_path: PathBuf,
+    antigravity_fetch_lock: tokio::sync::Mutex<()>,
+    antigravity_cache: Mutex<Option<(Instant, ProviderSnapshot)>>,
+    antigravity_cache_path: PathBuf,
     account_quota_cache: Mutex<HashMap<String, (u64, Instant, AccountWeeklyQuota)>>,
     account_generation: AtomicU64,
     observed_login: Mutex<Option<std::time::SystemTime>>,
@@ -47,6 +51,8 @@ struct AppState {
 }
 
 const INACTIVE_ACCOUNT_QUOTA_TTL: Duration = Duration::from_secs(5 * 60);
+const ANTIGRAVITY_CACHE_TTL: Duration = Duration::from_secs(60);
+const ANTIGRAVITY_MANUAL_COOLDOWN: Duration = Duration::from_secs(15);
 const SNAPSHOT_CACHE_SCHEMA_VERSION: u8 = 1;
 
 #[derive(Deserialize, Serialize)]
@@ -300,6 +306,110 @@ async fn refresh_snapshots(state: State<'_, AppState>) -> Result<Vec<ProviderSna
 #[tauri::command]
 fn get_cached_snapshots(state: State<'_, AppState>) -> Vec<ProviderSnapshot> {
     load_persisted_snapshots(&state.snapshot_cache_path)
+}
+
+fn load_persisted_antigravity_snapshot(path: &PathBuf) -> Option<ProviderSnapshot> {
+    let raw = fs::read(path).ok()?;
+    let mut snapshot = serde_json::from_slice::<ProviderSnapshot>(&raw).ok()?;
+    if snapshot.provider != "antigravity"
+        || snapshot.status != "ok"
+        || (snapshot.short_window.is_none() && snapshot.weekly_window.is_none())
+    {
+        return None;
+    }
+    snapshot.status = "stale".into();
+    snapshot.message = Some("Updating latest quota.".into());
+    Some(snapshot)
+}
+
+fn persist_antigravity_snapshot(path: &PathBuf, snapshot: &ProviderSnapshot) -> Result<(), String> {
+    if snapshot.status != "ok" {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|_| "failed to create antigravity cache directory".to_string())?;
+    }
+    let serialized = serde_json::to_vec(snapshot)
+        .map_err(|_| "failed to serialize antigravity snapshot cache".to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    let backup = path.with_extension("json.bak");
+    let mut file = fs::File::create(&temporary)
+        .map_err(|_| "failed to create temporary antigravity cache".to_string())?;
+    file.write_all(&serialized)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "failed to write antigravity snapshot cache".to_string())?;
+    if path.exists() {
+        let _ = fs::remove_file(&backup);
+        fs::rename(path, &backup).map_err(|_| "failed to back up antigravity cache".to_string())?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::rename(&backup, path);
+        return Err(format!("failed to commit antigravity cache: {error}"));
+    }
+    Ok(())
+}
+
+fn cached_antigravity_snapshot(state: &AppState, ttl: Option<Duration>, only_ok: bool) -> Option<ProviderSnapshot> {
+    let cache = state.antigravity_cache.lock().ok()?;
+    let (time, snapshot) = cache.as_ref()?;
+    if only_ok && snapshot.status != "ok" {
+        return None;
+    }
+    if ttl.is_some_and(|limit| time.elapsed() >= limit) {
+        return None;
+    }
+    Some(snapshot.clone())
+}
+
+#[tauri::command]
+fn get_cached_antigravity_snapshot(state: State<'_, AppState>) -> Option<ProviderSnapshot> {
+    cached_antigravity_snapshot(state.inner(), None, false)
+        .or_else(|| load_persisted_antigravity_snapshot(&state.antigravity_cache_path))
+}
+
+async fn refresh_antigravity_inner(app: &AppHandle, state: &AppState, force: bool) -> ProviderSnapshot {
+    let cache_ttl = if force { ANTIGRAVITY_MANUAL_COOLDOWN } else { ANTIGRAVITY_CACHE_TTL };
+    if let Some(snapshot) = cached_antigravity_snapshot(state, Some(cache_ttl), true) {
+        return snapshot;
+    }
+    let _guard = state.antigravity_fetch_lock.lock().await;
+    if let Some(snapshot) = cached_antigravity_snapshot(state, Some(cache_ttl), true) {
+        return snapshot;
+    }
+    let snapshot = tauri::async_runtime::spawn_blocking(antigravity::fetch_snapshot_blocking)
+        .await
+        .unwrap_or_else(|_| {
+            ProviderSnapshot::failure_for(
+                "antigravity",
+                "ANTIGRAVITY",
+                "unavailable",
+                "Antigravity quota is temporarily unavailable. It will retry automatically.",
+            )
+        });
+    if snapshot.status == "ok" {
+        if let Ok(mut cache) = state.antigravity_cache.lock() {
+            *cache = Some((Instant::now(), snapshot.clone()));
+        }
+        if let Err(error) = persist_antigravity_snapshot(&state.antigravity_cache_path, &snapshot) {
+            eprintln!("{error}");
+        }
+        let _ = app.emit_to("widget", "antigravity-snapshot-updated", snapshot.clone());
+    } else if snapshot.status == "signed_out" {
+        if let Ok(mut cache) = state.antigravity_cache.lock() {
+            *cache = Some((Instant::now(), snapshot.clone()));
+        }
+        let _ = app.emit_to("widget", "antigravity-snapshot-updated", snapshot.clone());
+    }
+    snapshot
+}
+
+#[tauri::command]
+async fn get_antigravity_snapshot(
+    app: AppHandle,
+    force: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<ProviderSnapshot, String> {
+    Ok(refresh_antigravity_inner(&app, state.inner(), force.unwrap_or(false)).await)
 }
 
 #[tauri::command]
@@ -1313,6 +1423,7 @@ pub fn run() {
             let data_dir = app.path().app_config_dir()?;
             let preferences_path = data_dir.join("preferences.json");
             let snapshot_cache_path = data_dir.join("snapshot-cache.json");
+            let antigravity_cache_path = data_dir.join("antigravity-snapshot-cache.json");
             let accounts_root = data_dir.join("accounts");
             let account_login_root = accounts_root.join("login-tasks");
             let preferences = load_preferences(&preferences_path);
@@ -1330,6 +1441,9 @@ pub fn run() {
                 fetch_lock: tokio::sync::Mutex::new(()),
                 snapshot_cache: Mutex::new(None),
                 snapshot_cache_path,
+                antigravity_fetch_lock: tokio::sync::Mutex::new(()),
+                antigravity_cache: Mutex::new(None),
+                antigravity_cache_path,
                 account_quota_cache: Mutex::new(HashMap::new()),
                 account_generation: AtomicU64::new(0),
                 observed_login: Mutex::new(login_revision()),
@@ -1341,6 +1455,11 @@ pub fn run() {
                 account_login_root,
             });
             // Desktop may refresh credentials or switch accounts outside this process.
+            let prewarm_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = prewarm_app.state::<AppState>();
+                let _ = refresh_antigravity_inner(&prewarm_app, state.inner(), false).await;
+            });
             if codex::auth_path().is_some() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -1385,6 +1504,8 @@ pub fn run() {
             get_snapshots,
             refresh_snapshots,
             get_cached_snapshots,
+            get_antigravity_snapshot,
+            get_cached_antigravity_snapshot,
             get_token_usage,
             get_preferences,
             set_preferences,
@@ -1516,6 +1637,7 @@ mod account_quota_tests {
             weekly_window: None,
             reset_credits: None,
             reset_credit_expires_at: Vec::new(),
+            model_pools: Vec::new(),
             updated_at: "2026-08-23T00:00:00Z".into(),
             status: "ok".into(),
             message: None,
