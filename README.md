@@ -7,8 +7,6 @@
 Quota Beacon Windows（聚合版）是一款独立维护、local-first 的 Tauri 桌面悬浮工具，同时支持查看 **Codex** 与 **Antigravity（反重力）** 的真实额度、重置时间、本机 Token 汇总与可定制的额度主题。
 
 > 当前 Windows 版本：`1.11.5`
->
-> Quota Beacon 是非官方社区项目，与 OpenAI、Google 不存在隶属、认可或赞助关系。
 
 ![Quota Beacon 产品主视觉](docs/images/quota-beacon-overview.png)
 
@@ -24,9 +22,10 @@ Quota Beacon Windows（聚合版）是一款独立维护、local-first 的 Tauri
 
 ## 平台状态
 
-| 平台 | 发布包 | 验证状态 |
-| --- | --- | --- |
-| Windows | unsigned 免安装 ZIP（下载解压即用） | Windows 11 实机验证 |
+| 平台 | 发布包 | 分支 / 入口 | 验证状态 |
+| --- | --- | --- | --- |
+| Windows | unsigned 免安装 ZIP（下载解压即用） | `Windows`（[下载最新 Windows 版](https://github.com/suzyac5318/Quota-Beacon/releases/latest)） | Windows 11 实机验证 |
+| macOS | 独立维护（最新公开版 `v1.9.9`） | [`macos` 分支](https://github.com/suzyac5318/Quota-Beacon/tree/macos) · [下载 `macos-v1.9.9`](https://github.com/suzyac5318/Quota-Beacon/releases/tag/macos-v1.9.9) | 由 `macos` 分支独立发布 |
 
 本分支只维护 Windows。macOS 使用独立的 `macos` 分支、`macos-v*` 标签、macOS CI 和 macOS Release，不从本分支构建或发布。
 
@@ -108,6 +107,8 @@ npm run package:portable
 GitHub Actions 会在 push/PR 时执行前端与 Windows 桌面检查。只有 `Windows` 分支上的 `windows-v*` 标签可生成 Windows 工件；版本提交使用 `windows-v<版本>: <说明>`。Release 标题固定为 `Quota Beacon Windows v<版本>`，且只能包含 Windows ZIP 与 SHA-256。维护流程见 [GitHub 发布清单](docs/GITHUB-RELEASE-CHECKLIST.md)。
 
 ## 衍生项目、许可证与商标
+
+Quota Beacon 是非官方社区项目，与 OpenAI、Google 不存在隶属、认可或赞助关系。
 
 Quota Beacon 基于上游开源项目衍生并独立维护。上游来源、贡献边界与许可要求见 [UPSTREAM-NOTICE.md](UPSTREAM-NOTICE.md)，代码按 [MIT License](LICENSE) 分发。
 
