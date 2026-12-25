@@ -2,6 +2,11 @@
 
 本文件记录本仓库可核实的版本与开发里程碑。未创建 Git 提交或标签的工作统一标记为“未发布”，不追溯虚构版本号。
 
+## 1.11.4 — 2026-12-25
+
+- 补全 Windows 聚合版（Codex + Antigravity）完整使用说明、免安装 ZIP 安装步骤、官方 `agy` CLI 配置指引与日常交互速览。
+- 同步更新便携包内 `README.txt`、[PRIVACY.md](PRIVACY.md)、[docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md) 与 [docs/RELEASE_TEMPLATE.md](docs/RELEASE_TEMPLATE.md)，明确 Antigravity 只读查询与数据边界。
+
 ## 1.11.3 — 2026-12-25
 
 - 优化悬浮球长时间失焦后首次悬停展开的流畅度，保持现有外观、布局与动画曲线不变。

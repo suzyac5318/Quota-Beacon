@@ -1,18 +1,20 @@
 # Quota Beacon Windows v<version>
 
-Quota Beacon Windows is a local-first floating desktop widget for checking Codex usage limits from the local Codex Desktop login state.
+Quota Beacon Windows (aggregate edition) is a local-first floating desktop widget for checking **Codex** and **Antigravity** usage limits on Windows.
 
 ## Download
 
 - `quota-beacon-windows-unsigned.zip`
 - `quota-beacon-windows-unsigned.zip.sha256`
 
-## Install
+## Install & Usage
 
-1. Sign in to Codex Desktop on the same Windows machine.
-2. Verify the ZIP with the published SHA-256 file.
-3. Extract the ZIP and run `Quota-Beacon.exe` directly; no installer or administrator rights are required. Microsoft Edge WebView2 Runtime is required. Settings remain in the Windows user data directory.
-4. Because the current build is unsigned, confirm the download came from this repository before accepting any SmartScreen prompt.
+1. Verify the ZIP against `quota-beacon-windows-unsigned.zip.sha256`.
+2. Extract the entire ZIP to a writable folder (do not run inside the archive) and run `Quota-Beacon.exe`. No installer, administrator rights, Node.js, or Rust are required. Microsoft Edge WebView2 Runtime is required.
+3. **Codex:** sign in to Codex Desktop on the same Windows machine to load real quotas automatically.
+4. **Antigravity (optional):** install the official `agy` CLI via PowerShell (`irm https://antigravity.google/cli/install.ps1 | iex`), then run `agy` (or `agy login`) to sign in with Google. Missing or signed-out `agy` does not affect the Codex view.
+5. Settings, the Codex account vault, and snapshot caches remain in the Windows user data directory. Exit from the system tray before replacing the executable.
+6. Because the current build is unsigned, confirm the download came from this repository before accepting any SmartScreen prompt.
 
 ## Checks
 

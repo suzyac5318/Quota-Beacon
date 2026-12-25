@@ -30,11 +30,17 @@ New-Item -ItemType Directory -Path $stage, $output -Force | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'Quota-Beacon.exe')
 Copy-Item -LiteralPath LICENSE, UPSTREAM-NOTICE.md -Destination $stage
 @"
-Quota Beacon Windows Portable v$version (x64, unsigned)
+Quota Beacon Windows Portable v$version (x64, unsigned) - Aggregate Edition
 
 1. Extract the entire ZIP to a writable folder. Do not run inside the ZIP.
-2. Sign in to Codex Desktop on this Windows user account.
-3. Run Quota-Beacon.exe. No installer or administrator rights are required.
+2. Codex view: sign in to Codex Desktop on this Windows user account.
+3. Antigravity view (optional): install the official agy CLI in PowerShell:
+     irm https://antigravity.google/cli/install.ps1 | iex
+   Then run 'agy' (or 'agy login') to sign in with Google.
+   Missing or signed-out agy does not affect the Codex view.
+4. Run Quota-Beacon.exe. No installer or administrator rights are required.
+   Switch between Codex and Antigravity via the dual-icon pill at the top
+   of the expanded card.
 
 Requires Windows 10/11 x64 and Microsoft Edge WebView2 Runtime.
 If WebView2 is missing, install Microsoft's Evergreen Runtime:
@@ -42,7 +48,7 @@ https://developer.microsoft.com/microsoft-edge/webview2/
 Node.js, Rust and Visual Studio are NOT required on the user's computer.
 
 This unsigned build may trigger SmartScreen. Verify the download source and SHA-256.
-Settings, account vault and window state are stored in the Windows user data
+Settings, account vault and snapshot caches are stored in the Windows user data
 directory, not beside the EXE. Removing this folder does not remove those data.
 Exit from the system tray before replacing the executable. If startup at login
 is enabled, disable it before moving the folder and re-enable it afterwards.
