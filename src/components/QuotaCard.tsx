@@ -221,7 +221,7 @@ export const QuotaCard = memo(function QuotaCard({
                 {isAntigravity ? (
                   <>
                     <div className="pool-primary-block">
-                      <p className="pool-primary-label quota-reveal quota-reveal--0">{weeklyOnly ? t.weeklyRemaining : t.shortRemaining}</p>
+                      <p className="pool-primary-label quota-reveal quota-reveal--0">{weeklyOnly ? t.weeklyRemaining : t.antigravityShortRemaining}</p>
                       <section className="primary-metric expanded-primary" aria-label={primaryLabel}><AnimatedNumber value={primary} /><small>%</small></section>
                     </div>
                     {claudeShort !== null ? (

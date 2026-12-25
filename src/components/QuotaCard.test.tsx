@@ -210,4 +210,48 @@ describe("QuotaCard content layers", () => {
     expect(view.queryByText(/重置机会/)).toBeNull();
     expect(view.queryByRole("button", { name: /ANTIGRAVITY/i })).toBeNull();
   });
+
+  it("uses compact English labels in Antigravity view so numeric columns do not shift", () => {
+    const agySnapshot: ProviderSnapshot = {
+      provider: "antigravity",
+      displayName: "ANTIGRAVITY",
+      plan: "AI",
+      shortWindow: { remainingPercent: 29, resetsAt: null, windowSeconds: 18_000 },
+      weeklyWindow: { remainingPercent: 78, resetsAt: null, windowSeconds: 604_800 },
+      resetCredits: null,
+      modelPools: [
+        {
+          id: "gemini-models",
+          name: "Gemini Models",
+          shortWindow: { remainingPercent: 29, resetsAt: "2026-12-25T09:05:17Z", windowSeconds: 18_000 },
+          weeklyWindow: { remainingPercent: 78, resetsAt: "2026-12-27T01:23:00Z", windowSeconds: 604_800 },
+        },
+        {
+          id: "claude-and-gpt-models",
+          name: "Claude and GPT models",
+          shortWindow: { remainingPercent: 75, resetsAt: "2026-12-25T09:24:29Z", windowSeconds: 18_000 },
+          weeklyWindow: { remainingPercent: 87, resetsAt: "2027-01-01T04:24:29Z", windowSeconds: 604_800 },
+        },
+      ],
+      updatedAt: "2026-12-25T05:00:00Z",
+      status: "ok",
+      message: null,
+    };
+
+    const view = render(
+      <QuotaCard
+        snapshot={agySnapshot}
+        preferences={{ ...preferences, language: "en" }}
+        providerCount={2}
+        activeProvider="antigravity"
+        onSelectProvider={vi.fn()}
+        {...callbacks}
+      />,
+    );
+
+    expect(view.getByText("5h remaining")).not.toBeNull();
+    expect(view.getByText("Claude 5h")).not.toBeNull();
+    expect(view.getByText("Gemini weekly")).not.toBeNull();
+    expect(view.getByText("Claude weekly")).not.toBeNull();
+  });
 });

@@ -190,8 +190,9 @@ button, input { font: inherit; }
 .token-cumulative { display: grid; justify-items: end; }
 .token-total small { margin-top: 2px; font-size: 9px; font-weight: 600; line-height: 12px; letter-spacing: .09em; text-transform: uppercase; }
 .token-total--loading .token-cumulative strong, .token-total--unavailable .token-cumulative strong { color: #454d58; font-size: 16px; letter-spacing: 0; }
-.quota-card--antigravity .metric-row { top: 68px; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.quota-card--antigravity .metric-row { top: 68px; grid-template-columns: 78px minmax(0, 1fr) 74px; gap: 8px; align-items: center; }
 .pool-primary-block, .pool-claude-short { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 5px; min-width: 0; }
+.pool-primary-block { width: 100%; }
 .pool-claude-short { justify-self: center; }
 .pool-primary-label { margin: 0; color: #39424d; font-size: 13px; font-weight: 600; line-height: 16px; white-space: nowrap; }
 .quota-card--antigravity .primary-metric { margin: 0; letter-spacing: -.05em; }
@@ -199,7 +200,7 @@ button, input { font: inherit; }
 .quota-card--antigravity .primary-metric small { margin-left: 2px; font-size: 18px; font-weight: 600; }
 .pool-claude-short strong { display: flex; align-items: baseline; margin: 0; color: var(--card-foreground, #17191f); font-size: 50px; font-weight: 600; line-height: 1; letter-spacing: -.05em; }
 .pool-claude-short strong small { margin-left: 2px; font-size: 18px; font-weight: 600; letter-spacing: 0; }
-.pool-weekly-summary { display: grid; gap: 8px; justify-items: end; justify-self: end; text-align: right; color: #39424d; }
+.pool-weekly-summary { width: 100%; display: grid; gap: 8px; justify-items: end; justify-self: end; text-align: right; color: #39424d; }
 .pool-weekly-summary__item { display: grid; justify-items: end; }
 .pool-weekly-summary__item span { display: block; font-size: 11px; font-weight: 550; line-height: 16px; white-space: nowrap; }
 .pool-weekly-summary__item strong { display: flex; align-items: baseline; color: var(--card-foreground, #17191f); font-size: 20px; font-weight: 600; line-height: 22px; letter-spacing: -.025em; }
