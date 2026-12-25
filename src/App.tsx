@@ -57,6 +57,8 @@ export default function App() {
   const paletteOpening = useRef(false);
   const paletteClosing = useRef(false);
   const hoveredRef = useRef(false);
+  const expandSequence = useRef(0);
+  const expandFrame = useRef<number | null>(null);
   const hoverExpandTimer = useRef<number | null>(null);
   const collapseDelayTimer = useRef<number | null>(null);
   const collapseResizeTimer = useRef<number | null>(null);
@@ -64,9 +66,14 @@ export default function App() {
   const t = copy[language];
 
   const clearWidgetMotionTimers = useCallback(() => {
+    expandSequence.current += 1;
     for (const timer of [hoverExpandTimer, collapseDelayTimer, collapseResizeTimer]) {
       if (timer.current !== null) window.clearTimeout(timer.current);
       timer.current = null;
+    }
+    if (expandFrame.current !== null) {
+      window.cancelAnimationFrame(expandFrame.current);
+      expandFrame.current = null;
     }
   }, []);
 
@@ -487,19 +494,39 @@ export default function App() {
     setHovered(value);
     if (value) {
       clearWidgetMotionTimers();
-      void setWidgetExpanded(true).catch((error) => reportOperationError("Widget expand failed.", error));
-      hoverExpandTimer.current = window.setTimeout(() => {
-        hoverExpandTimer.current = null;
-        if (hoveredRef.current || paletteActive.current) {
+      const sequence = expandSequence.current;
+      const expandReady = setWidgetExpanded(true).catch((error) => {
+        reportOperationError("Widget expand failed.", error);
+      });
+      const liftDelay = new Promise<void>((resolve) => {
+        hoverExpandTimer.current = window.setTimeout(() => {
+          hoverExpandTimer.current = null;
+          resolve();
+        }, HOVER_LIFT_MS);
+      });
+      void Promise.all([expandReady, liftDelay]).then(() => {
+        if (expandSequence.current !== sequence || (!hoveredRef.current && !paletteActive.current)) {
+          return;
+        }
+        expandFrame.current = window.requestAnimationFrame(() => {
+          expandFrame.current = null;
+          if (expandSequence.current !== sequence || (!hoveredRef.current && !paletteActive.current)) {
+            return;
+          }
           void setWidgetClip(true);
           setCompact(false);
-        }
-      }, HOVER_LIFT_MS);
+        });
+      });
       return;
     }
+    expandSequence.current += 1;
     if (hoverExpandTimer.current !== null) {
       window.clearTimeout(hoverExpandTimer.current);
       hoverExpandTimer.current = null;
+    }
+    if (expandFrame.current !== null) {
+      window.cancelAnimationFrame(expandFrame.current);
+      expandFrame.current = null;
     }
     scheduleCollapse(true);
   }, [clearWidgetMotionTimers, scheduleCollapse]);

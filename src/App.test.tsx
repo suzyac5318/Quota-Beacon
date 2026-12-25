@@ -3,7 +3,7 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { fetchAntigravitySnapshot, fetchSnapshots, getPreferences, updatePreferences } from "./lib/bridge";
+import { fetchAntigravitySnapshot, fetchSnapshots, getPreferences, setWidgetClip, setWidgetExpanded, updatePreferences } from "./lib/bridge";
 import type { ProviderSnapshot, WidgetPreferences } from "./types";
 
 const preferences: WidgetPreferences = {
@@ -323,6 +323,83 @@ describe("quota refresh coordination", () => {
 
     await act(async () => resolveAgy(antigravitySnapshot));
     await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("75"));
+    view.unmount();
+  });
+
+  it("waits for window resize completion before starting clip and card expansion", async () => {
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 100 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 100 });
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      return window.setTimeout(() => cb(performance.now()), 0);
+    });
+    let resolveExpand!: () => void;
+    vi.mocked(setWidgetExpanded).mockReturnValueOnce(new Promise<void>((resolve) => {
+      resolveExpand = resolve;
+    }));
+    vi.mocked(fetchSnapshots).mockResolvedValue([snapshot]);
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("74"));
+    const card = view.container.querySelector("main")!;
+    expect(card.classList.contains("quota-card--compact")).toBe(true);
+
+    fireEvent.mouseEnter(card);
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+
+    expect(setWidgetExpanded).toHaveBeenCalledWith(true);
+    expect(setWidgetClip).not.toHaveBeenCalledWith(true);
+    expect(card.classList.contains("quota-card--compact")).toBe(true);
+
+    await act(async () => {
+      resolveExpand();
+      await new Promise((resolve) => window.setTimeout(resolve, 20));
+    });
+
+    expect(setWidgetClip).toHaveBeenCalledWith(true);
+    expect(card.classList.contains("quota-card--compact")).toBe(false);
+
+    rafSpy.mockRestore();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight });
+    view.unmount();
+  });
+
+  it("cancels expansion when the pointer leaves before window resize completes", async () => {
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 100 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 100 });
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      return window.setTimeout(() => cb(performance.now()), 0);
+    });
+    let resolveExpand!: () => void;
+    vi.mocked(setWidgetExpanded).mockReturnValueOnce(new Promise<void>((resolve) => {
+      resolveExpand = resolve;
+    }));
+    vi.mocked(fetchSnapshots).mockResolvedValue([snapshot]);
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("74"));
+    const card = view.container.querySelector("main")!;
+    expect(card.classList.contains("quota-card--compact")).toBe(true);
+
+    fireEvent.mouseEnter(card);
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+    fireEvent.mouseLeave(card);
+
+    await act(async () => {
+      resolveExpand();
+      await new Promise((resolve) => window.setTimeout(resolve, 20));
+    });
+
+    expect(setWidgetClip).not.toHaveBeenCalledWith(true);
+    expect(card.classList.contains("quota-card--compact")).toBe(true);
+
+    rafSpy.mockRestore();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight });
     view.unmount();
   });
 });

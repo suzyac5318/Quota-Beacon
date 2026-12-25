@@ -1404,7 +1404,34 @@ fn refresh_tray_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()>
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn disable_process_eco_qos() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+}
+
+#[cfg(not(target_os = "windows"))]
+fn disable_process_eco_qos() {}
+
 pub fn run() {
+    disable_process_eco_qos();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("widget") {
@@ -1556,7 +1583,7 @@ pub fn run() {
                     | WindowEvent::ScaleFactorChanged { .. }
             );
             if material_window && material_geometry_changed {
-                window_material::sync_window_material(window.app_handle());
+                window_material::sync_window_material_for(window.app_handle(), window.label());
             }
             if window.label() == "widget" && material_geometry_changed {
                 let _ = position_palette_windows(window.app_handle());

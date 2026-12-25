@@ -125,6 +125,8 @@ static CLIP_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "windows")]
 static CLIP_PROGRESS: AtomicI32 = AtomicI32::new(0);
 #[cfg(target_os = "windows")]
+static WIDGET_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
 static PALETTE_MATERIAL_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "windows")]
 static PALETTE_TRANSFORM_PROGRESS: AtomicI32 = AtomicI32::new(0);
@@ -607,7 +609,9 @@ fn sync_blur_window(window: &BlurWindow, app: &AppHandle) -> Result<(), String> 
     let parent = window.parent as HWND;
     let surface = window.surface as HWND;
     if unsafe { IsWindowVisible(parent) } == 0 {
-        unsafe { ShowWindow(surface, SW_HIDE) };
+        if unsafe { IsWindowVisible(surface) } != 0 {
+            unsafe { ShowWindow(surface, SW_HIDE) };
+        }
         return Ok(());
     }
     let mut parent_rect = RECT::default();
@@ -734,6 +738,21 @@ pub fn sync_window_material(app: &AppHandle) {
 }
 
 #[cfg(target_os = "windows")]
+pub fn sync_window_material_for(app: &AppHandle, label: &str) {
+    let Some(slot) = BLUR_WINDOWS.get() else {
+        return;
+    };
+    let Ok(slot) = slot.lock() else {
+        return;
+    };
+    if let Some(window) = slot.iter().find(|window| window.label == label) {
+        if let Err(error) = sync_blur_window(window, app) {
+            eprintln!("{} light blur sync failed: {error}", window.label);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub fn set_widget_css_scale(app: &AppHandle, scale: f32) {
     if !scale.is_finite() || !(0.5..=5.0).contains(&scale) {
         return;
@@ -804,8 +823,25 @@ pub fn animate_widget_region(app: AppHandle, expanded: bool) {
             let progress = start + (target - start) * eased;
             CLIP_PROGRESS.store((progress * 1000.0).round() as i32, Ordering::SeqCst);
             if let Some(window) = app.get_webview_window("widget") {
-                let sync_app = app.clone();
-                let _ = window.run_on_main_thread(move || sync_window_material(&sync_app));
+                if linear >= 1.0 {
+                    let sync_app = app.clone();
+                    let _ = window.run_on_main_thread(move || {
+                        sync_window_material_for(&sync_app, "widget");
+                        WIDGET_SYNC_PENDING.store(false, Ordering::SeqCst);
+                    });
+                } else if WIDGET_SYNC_PENDING
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let sync_app = app.clone();
+                    let dispatched = window.run_on_main_thread(move || {
+                        sync_window_material_for(&sync_app, "widget");
+                        WIDGET_SYNC_PENDING.store(false, Ordering::SeqCst);
+                    });
+                    if dispatched.is_err() {
+                        WIDGET_SYNC_PENDING.store(false, Ordering::SeqCst);
+                    }
+                }
             }
             if linear >= 1.0 {
                 break;
@@ -1130,6 +1166,9 @@ pub fn apply_window_materials(_app: &AppHandle) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn sync_window_material(_app: &AppHandle) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sync_window_material_for(_app: &AppHandle, _label: &str) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_widget_css_scale(_app: &AppHandle, _scale: f32) {}

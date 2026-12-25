@@ -66,6 +66,29 @@ const mockTokenUsage: TokenUsageSummary = {
 
 export const isTauri = () => "__TAURI_INTERNALS__" in window;
 
+let coreApiPromise: Promise<typeof import("@tauri-apps/api/core")> | null = null;
+let windowApiPromise: Promise<typeof import("@tauri-apps/api/window")> | null = null;
+let lastSyncedWidgetCssScale: number | null = null;
+
+function getCoreApi() {
+  if (!coreApiPromise) {
+    coreApiPromise = import("@tauri-apps/api/core");
+  }
+  return coreApiPromise;
+}
+
+function getWindowApi() {
+  if (!windowApiPromise) {
+    windowApiPromise = import("@tauri-apps/api/window");
+  }
+  return windowApiPromise;
+}
+
+if (typeof window !== "undefined" && isTauri()) {
+  void getCoreApi();
+  void getWindowApi();
+}
+
 export async function fetchSnapshots(force = false): Promise<ProviderSnapshot[]> {
   if (!isTauri()) return [mockSnapshot];
   const { invoke } = await import("@tauri-apps/api/core");
@@ -122,13 +145,13 @@ export async function setAlwaysOnTop(alwaysOnTop: boolean): Promise<WidgetPrefer
 
 export async function startDragging(): Promise<void> {
   if (!isTauri()) return;
-  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  const { getCurrentWindow } = await getWindowApi();
   await getCurrentWindow().startDragging();
 }
 
 export async function setWidgetExpanded(expanded: boolean): Promise<void> {
   if (!isTauri()) return;
-  const { getCurrentWindow, LogicalSize } = await import("@tauri-apps/api/window");
+  const { getCurrentWindow, LogicalSize } = await getWindowApi();
   const size = expanded ? new LogicalSize(320, 320) : new LogicalSize(100, 100);
   await getCurrentWindow().setSize(size);
 }
@@ -167,15 +190,15 @@ export async function setAccountSwitcherExpanded(expanded: boolean, reducedMotio
 
 export async function setWidgetClip(expanded: boolean): Promise<void> {
   if (!isTauri()) return;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   await invoke("set_widget_clip", { expanded });
 }
 
 export async function syncWidgetCssScale(cssViewportWidth: number): Promise<void> {
   if (!isTauri() || !Number.isFinite(cssViewportWidth) || cssViewportWidth <= 0) return;
   const [{ invoke }, { getCurrentWindow }] = await Promise.all([
-    import("@tauri-apps/api/core"),
-    import("@tauri-apps/api/window"),
+    getCoreApi(),
+    getWindowApi(),
   ]);
   // `outerSize()` includes the invisible Win32 frame around a transparent
   // window. The WebView viewport occupies the client area, so using the outer
@@ -184,7 +207,16 @@ export async function syncWidgetCssScale(cssViewportWidth: number): Promise<void
   const physicalSize = await getCurrentWindow().innerSize();
   const scale = physicalSize.width / cssViewportWidth;
   if (!Number.isFinite(scale) || scale <= 0) return;
-  await invoke("set_widget_css_scale", { scale });
+  if (lastSyncedWidgetCssScale !== null && Math.abs(scale - lastSyncedWidgetCssScale) < 0.001) {
+    return;
+  }
+  lastSyncedWidgetCssScale = scale;
+  try {
+    await invoke("set_widget_css_scale", { scale });
+  } catch (error) {
+    lastSyncedWidgetCssScale = null;
+    throw error;
+  }
 }
 
 export async function openPalettePreview(percent: number): Promise<void> {
