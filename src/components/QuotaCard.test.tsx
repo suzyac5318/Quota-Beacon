@@ -196,7 +196,7 @@ describe("QuotaCard content layers", () => {
       />,
     );
 
-    expect(view.getByText("5 小时剩余")).not.toBeNull();
+    expect(view.getByText("Gemini 5h")).not.toBeNull();
     expect(view.queryByText("5 小时最低剩余")).toBeNull();
     expect(view.queryByText("本周最低")).toBeNull();
     expect(view.getByText("Claude 5h")).not.toBeNull();
@@ -249,7 +249,7 @@ describe("QuotaCard content layers", () => {
       />,
     );
 
-    expect(view.getByText("5h remaining")).not.toBeNull();
+    expect(view.getByText("Gemini 5h")).not.toBeNull();
     expect(view.getByText("Claude 5h")).not.toBeNull();
     expect(view.getByText("Gemini weekly")).not.toBeNull();
     expect(view.getByText("Claude weekly")).not.toBeNull();

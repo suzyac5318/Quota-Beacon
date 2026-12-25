@@ -6,7 +6,7 @@ export const copy = {
   "zh-CN": {
     accountFallback: "ACCOUNT",
     active: "正在消耗额度",
-    antigravityShortRemaining: "5 小时剩余",
+    antigravityShortRemaining: "Gemini 5h",
     antigravitySignedInRequired: "请先登录反重力 CLI",
     availableLabel: (percent: number) => `5 小时额度剩余 ${percent}%`,
     claudeShortLabel: "Claude 5h",
@@ -67,7 +67,7 @@ export const copy = {
   en: {
     accountFallback: "ACCOUNT",
     active: "Quota in use",
-    antigravityShortRemaining: "5h remaining",
+    antigravityShortRemaining: "Gemini 5h",
     antigravitySignedInRequired: "Sign in to Antigravity CLI",
     availableLabel: (percent: number) => `5-hour quota remaining ${percent}%`,
     claudeShortLabel: "Claude 5h",

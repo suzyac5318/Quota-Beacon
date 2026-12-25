@@ -259,17 +259,17 @@ pub(crate) fn parse_usage_output(stdout: &str, stderr: &str, success: bool) -> P
         );
     }
 
-    let short_window = pools
+    let gemini_pool = pools
         .iter()
-        .filter_map(|pool| pool.short_window.as_ref())
-        .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
-        .cloned();
+        .find(|pool| pool.name.to_ascii_lowercase().contains("gemini"));
 
-    let weekly_window = pools
-        .iter()
-        .filter_map(|pool| pool.weekly_window.as_ref())
-        .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
-        .cloned();
+    let short_window = gemini_pool
+        .and_then(|pool| pool.short_window.clone())
+        .or_else(|| pools.iter().find_map(|pool| pool.short_window.clone()));
+
+    let weekly_window = gemini_pool
+        .and_then(|pool| pool.weekly_window.clone())
+        .or_else(|| pools.iter().find_map(|pool| pool.weekly_window.clone()));
 
     ProviderSnapshot {
         provider: PROVIDER_ID.into(),
@@ -442,7 +442,7 @@ mod tests {
     }"#;
 
     #[test]
-    fn parses_dual_pool_usage_and_picks_lowest_five_hour_and_weekly_windows() {
+    fn parses_dual_pool_usage_and_prefers_gemini_as_primary_windows() {
         let snapshot = parse_usage_output(SAMPLE_JSON, "", true);
         assert_eq!(snapshot.provider, "antigravity");
         assert_eq!(snapshot.display_name, "ANTIGRAVITY");
@@ -450,17 +450,75 @@ mod tests {
         assert_eq!(snapshot.model_pools.len(), 2);
 
         let short = snapshot.short_window.as_ref().unwrap();
-        assert!((short.remaining_percent - 74.92682).abs() < 0.01);
-        assert_eq!(short.resets_at.as_deref(), Some("2026-12-25T09:24:29Z"));
+        assert!((short.remaining_percent - 89.53256).abs() < 0.01);
+        assert_eq!(short.resets_at.as_deref(), Some("2026-12-25T09:05:17Z"));
         assert_eq!(short.window_seconds, 18_000);
 
         let weekly = snapshot.weekly_window.as_ref().unwrap();
-        assert!((weekly.remaining_percent - 87.46341).abs() < 0.01);
-        assert_eq!(weekly.resets_at.as_deref(), Some("2027-01-01T04:24:29Z"));
+        assert!((weekly.remaining_percent - 97.13314).abs() < 0.01);
+        assert_eq!(weekly.resets_at.as_deref(), Some("2026-12-27T01:23:00Z"));
         assert_eq!(weekly.window_seconds, 604_800);
 
         assert_eq!(snapshot.model_pools[0].id, "gemini-models");
         assert_eq!(snapshot.model_pools[1].id, "claude-and-gpt-models");
+    }
+
+    #[test]
+    fn keeps_gemini_hundred_percent_primary_even_when_claude_is_lower() {
+        let json = r#"{
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    { "id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-25T09:24:29Z" },
+                    { "id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.87, "reset_time": "2027-01-01T04:24:29Z" }
+                  ]
+                },
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    { "id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1.0, "reset_time": "2026-12-25T14:00:00Z" },
+                    { "id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.74, "reset_time": "2026-12-27T01:23:00Z" }
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+        let snapshot = parse_usage_output(json, "", true);
+        assert_eq!(snapshot.status, "ok");
+        assert!((snapshot.short_window.as_ref().unwrap().remaining_percent - 100.0).abs() < 0.01);
+        assert_eq!(snapshot.short_window.as_ref().unwrap().resets_at.as_deref(), Some("2026-12-25T14:00:00Z"));
+        assert!((snapshot.weekly_window.as_ref().unwrap().remaining_percent - 74.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn falls_back_to_first_pool_when_gemini_pool_is_absent() {
+        let json = r#"{
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    { "id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.62, "reset_time": "2026-12-25T09:24:29Z" },
+                    { "id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.80, "reset_time": "2027-01-01T04:24:29Z" }
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+        let snapshot = parse_usage_output(json, "", true);
+        assert_eq!(snapshot.status, "ok");
+        assert!((snapshot.short_window.as_ref().unwrap().remaining_percent - 62.0).abs() < 0.01);
+        assert!((snapshot.weekly_window.as_ref().unwrap().remaining_percent - 80.0).abs() < 0.01);
     }
 
     #[test]

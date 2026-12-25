@@ -31,16 +31,16 @@ const mockAntigravitySnapshot: ProviderSnapshot = {
   provider: "antigravity",
   displayName: "ANTIGRAVITY",
   plan: "AI",
-  shortWindow: { remainingPercent: 75, resetsAt: new Date(Date.now() + 263 * 60_000).toISOString(), windowSeconds: 18_000 },
-  weeklyWindow: { remainingPercent: 87, resetsAt: new Date(Date.now() + 6.9 * 86_400_000).toISOString(), windowSeconds: 604_800 },
+  shortWindow: { remainingPercent: 100, resetsAt: new Date(Date.now() + 298 * 60_000).toISOString(), windowSeconds: 18_000 },
+  weeklyWindow: { remainingPercent: 74, resetsAt: new Date(Date.now() + 1.8 * 86_400_000).toISOString(), windowSeconds: 604_800 },
   resetCredits: null,
   resetCreditExpiresAt: [],
   modelPools: [
     {
       id: "gemini-models",
       name: "Gemini Models",
-      shortWindow: { remainingPercent: 90, resetsAt: new Date(Date.now() + 244 * 60_000).toISOString(), windowSeconds: 18_000 },
-      weeklyWindow: { remainingPercent: 97, resetsAt: new Date(Date.now() + 1.8 * 86_400_000).toISOString(), windowSeconds: 604_800 },
+      shortWindow: { remainingPercent: 100, resetsAt: new Date(Date.now() + 298 * 60_000).toISOString(), windowSeconds: 18_000 },
+      weeklyWindow: { remainingPercent: 74, resetsAt: new Date(Date.now() + 1.8 * 86_400_000).toISOString(), windowSeconds: 604_800 },
     },
     {
       id: "claude-and-gpt-models",

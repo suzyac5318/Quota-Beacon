@@ -317,6 +317,18 @@ fn load_persisted_antigravity_snapshot(path: &PathBuf) -> Option<ProviderSnapsho
     {
         return None;
     }
+    if let Some(gemini_pool) = snapshot
+        .model_pools
+        .iter()
+        .find(|pool| pool.name.to_ascii_lowercase().contains("gemini"))
+    {
+        if gemini_pool.short_window.is_some() {
+            snapshot.short_window = gemini_pool.short_window.clone();
+        }
+        if gemini_pool.weekly_window.is_some() {
+            snapshot.weekly_window = gemini_pool.weekly_window.clone();
+        }
+    }
     snapshot.status = "stale".into();
     snapshot.message = Some("Updating latest quota.".into());
     Some(snapshot)

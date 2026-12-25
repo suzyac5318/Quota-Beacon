@@ -6,7 +6,7 @@
 
 Quota Beacon Windows（聚合版）是一款独立维护、local-first 的 Tauri 桌面悬浮工具，同时支持查看 **Codex** 与 **Antigravity（反重力）** 的真实额度、重置时间、本机 Token 汇总与可定制的额度主题。
 
-> 当前 Windows 版本：`1.11.4`
+> 当前 Windows 版本：`1.11.5`
 >
 > Quota Beacon 是非官方社区项目，与 OpenAI、Google 不存在隶属、认可或赞助关系。
 
