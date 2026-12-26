@@ -267,6 +267,7 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    const cachedAntigravityPromise = fetchCachedAntigravitySnapshot().catch(() => null);
     const loadPreferences = async () => {
       let lastError: unknown = null;
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -274,9 +275,19 @@ export default function App() {
           const value = await getPreferences();
           if (!cancelled) {
             const normalized = { ...DEFAULT_PREFS, ...value, language: normalizeLanguage(value.language), paletteColors: normalizePaletteColors(value.paletteColors) };
-            setPreferences(normalized);
-            if (normalized.pinnedProvider === "antigravity" || normalized.pinnedProvider === "codex") {
-              setSelectedProvider(normalized.pinnedProvider);
+            if (normalized.pinnedProvider === "antigravity") {
+              const cachedAntigravity = await cachedAntigravityPromise;
+              if (cancelled) return;
+              setPreferences(normalized);
+              if (cachedAntigravity) {
+                setAntigravitySnapshot((current) => current ? mergeSnapshots([cachedAntigravity], [current])[0] : cachedAntigravity);
+              }
+              setSelectedProvider("antigravity");
+            } else {
+              setPreferences(normalized);
+              if (normalized.pinnedProvider === "codex") {
+                setSelectedProvider("codex");
+              }
             }
           }
           return;
@@ -292,11 +303,11 @@ export default function App() {
         setSnapshots((current) => current.length > 0 ? mergeSnapshots(values, current) : values);
       }
     }).catch(() => undefined);
-    void fetchCachedAntigravitySnapshot().then((value) => {
+    void cachedAntigravityPromise.then((value) => {
       if (!cancelled && value) {
         setAntigravitySnapshot((current) => current ? mergeSnapshots([value], [current])[0] : value);
       }
-    }).catch(() => undefined);
+    });
     void refresh("manual");
     void refreshAntigravity("auto");
     void getAccountVault().then(setAccountVault).catch(() => undefined);

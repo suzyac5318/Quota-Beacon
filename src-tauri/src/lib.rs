@@ -38,6 +38,7 @@ struct AppState {
     snapshot_cache_path: PathBuf,
     antigravity_fetch_lock: tokio::sync::Mutex<()>,
     antigravity_cache: Mutex<Option<(Instant, ProviderSnapshot)>>,
+    antigravity_last_attempt: Mutex<Option<(Instant, ProviderSnapshot)>>,
     antigravity_cache_path: PathBuf,
     account_quota_cache: Mutex<HashMap<String, (u64, Instant, AccountWeeklyQuota)>>,
     account_generation: AtomicU64,
@@ -53,6 +54,7 @@ struct AppState {
 const INACTIVE_ACCOUNT_QUOTA_TTL: Duration = Duration::from_secs(5 * 60);
 const ANTIGRAVITY_CACHE_TTL: Duration = Duration::from_secs(60);
 const ANTIGRAVITY_MANUAL_COOLDOWN: Duration = Duration::from_secs(15);
+const ANTIGRAVITY_FAILURE_COALESCE: Duration = Duration::from_secs(4);
 const SNAPSHOT_CACHE_SCHEMA_VERSION: u8 = 1;
 
 #[derive(Deserialize, Serialize)]
@@ -308,9 +310,8 @@ fn get_cached_snapshots(state: State<'_, AppState>) -> Vec<ProviderSnapshot> {
     load_persisted_snapshots(&state.snapshot_cache_path)
 }
 
-fn load_persisted_antigravity_snapshot(path: &PathBuf) -> Option<ProviderSnapshot> {
-    let raw = fs::read(path).ok()?;
-    let mut snapshot = serde_json::from_slice::<ProviderSnapshot>(&raw).ok()?;
+fn parse_persisted_antigravity_snapshot(raw: &[u8]) -> Option<ProviderSnapshot> {
+    let mut snapshot = serde_json::from_slice::<ProviderSnapshot>(raw).ok()?;
     if snapshot.provider != "antigravity"
         || snapshot.status != "ok"
         || (snapshot.short_window.is_none() && snapshot.weekly_window.is_none())
@@ -332,6 +333,18 @@ fn load_persisted_antigravity_snapshot(path: &PathBuf) -> Option<ProviderSnapsho
     snapshot.status = "stale".into();
     snapshot.message = Some("Updating latest quota.".into());
     Some(snapshot)
+}
+
+fn load_persisted_antigravity_snapshot(path: &PathBuf) -> Option<ProviderSnapshot> {
+    let backup = path.with_extension("json.bak");
+    fs::read(path)
+        .ok()
+        .and_then(|raw| parse_persisted_antigravity_snapshot(&raw))
+        .or_else(|| {
+            fs::read(&backup)
+                .ok()
+                .and_then(|raw| parse_persisted_antigravity_snapshot(&raw))
+        })
 }
 
 fn persist_antigravity_snapshot(path: &PathBuf, snapshot: &ProviderSnapshot) -> Result<(), String> {
@@ -379,6 +392,21 @@ fn get_cached_antigravity_snapshot(state: State<'_, AppState>) -> Option<Provide
         .or_else(|| load_persisted_antigravity_snapshot(&state.antigravity_cache_path))
 }
 
+fn recent_antigravity_attempt(
+    attempt: Option<&(Instant, ProviderSnapshot)>,
+    force: bool,
+) -> Option<ProviderSnapshot> {
+    if force {
+        return None;
+    }
+    let (time, snapshot) = attempt?;
+    if time.elapsed() < ANTIGRAVITY_FAILURE_COALESCE {
+        Some(snapshot.clone())
+    } else {
+        None
+    }
+}
+
 async fn refresh_antigravity_inner(app: &AppHandle, state: &AppState, force: bool) -> ProviderSnapshot {
     let cache_ttl = if force { ANTIGRAVITY_MANUAL_COOLDOWN } else { ANTIGRAVITY_CACHE_TTL };
     if let Some(snapshot) = cached_antigravity_snapshot(state, Some(cache_ttl), true) {
@@ -387,6 +415,11 @@ async fn refresh_antigravity_inner(app: &AppHandle, state: &AppState, force: boo
     let _guard = state.antigravity_fetch_lock.lock().await;
     if let Some(snapshot) = cached_antigravity_snapshot(state, Some(cache_ttl), true) {
         return snapshot;
+    }
+    if let Ok(last_attempt) = state.antigravity_last_attempt.lock() {
+        if let Some(snapshot) = recent_antigravity_attempt(last_attempt.as_ref(), force) {
+            return snapshot;
+        }
     }
     let snapshot = tauri::async_runtime::spawn_blocking(antigravity::fetch_snapshot_blocking)
         .await
@@ -398,6 +431,9 @@ async fn refresh_antigravity_inner(app: &AppHandle, state: &AppState, force: boo
                 "Antigravity quota is temporarily unavailable. It will retry automatically.",
             )
         });
+    if let Ok(mut last_attempt) = state.antigravity_last_attempt.lock() {
+        *last_attempt = Some((Instant::now(), snapshot.clone()));
+    }
     if snapshot.status == "ok" {
         if let Ok(mut cache) = state.antigravity_cache.lock() {
             *cache = Some((Instant::now(), snapshot.clone()));
@@ -1463,6 +1499,8 @@ pub fn run() {
             let preferences_path = data_dir.join("preferences.json");
             let snapshot_cache_path = data_dir.join("snapshot-cache.json");
             let antigravity_cache_path = data_dir.join("antigravity-snapshot-cache.json");
+            let initial_antigravity_cache = load_persisted_antigravity_snapshot(&antigravity_cache_path)
+                .map(|snapshot| (Instant::now(), snapshot));
             let accounts_root = data_dir.join("accounts");
             let account_login_root = accounts_root.join("login-tasks");
             let preferences = load_preferences(&preferences_path);
@@ -1481,7 +1519,8 @@ pub fn run() {
                 snapshot_cache: Mutex::new(None),
                 snapshot_cache_path,
                 antigravity_fetch_lock: tokio::sync::Mutex::new(()),
-                antigravity_cache: Mutex::new(None),
+                antigravity_cache: Mutex::new(initial_antigravity_cache),
+                antigravity_last_attempt: Mutex::new(None),
                 antigravity_cache_path,
                 account_quota_cache: Mutex::new(HashMap::new()),
                 account_generation: AtomicU64::new(0),
@@ -1747,5 +1786,90 @@ mod account_quota_tests {
             7,
             Instant::now()
         ));
+    }
+
+    fn successful_antigravity_snapshot() -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider: "antigravity".into(),
+            display_name: "ANTIGRAVITY".into(),
+            plan: Some("AI".into()),
+            short_window: Some(models::UsageWindow {
+                remaining_percent: 50.0,
+                resets_at: None,
+                window_seconds: 18_000,
+            }),
+            weekly_window: Some(models::UsageWindow {
+                remaining_percent: 60.0,
+                resets_at: None,
+                window_seconds: 604_800,
+            }),
+            reset_credits: None,
+            reset_credit_expires_at: Vec::new(),
+            model_pools: vec![
+                models::ModelPoolQuota {
+                    id: "gemini-models".into(),
+                    name: "Gemini Models".into(),
+                    short_window: Some(models::UsageWindow {
+                        remaining_percent: 88.0,
+                        resets_at: None,
+                        window_seconds: 18_000,
+                    }),
+                    weekly_window: Some(models::UsageWindow {
+                        remaining_percent: 72.0,
+                        resets_at: None,
+                        window_seconds: 604_800,
+                    }),
+                },
+            ],
+            updated_at: "2026-12-26T00:00:00Z".into(),
+            status: "ok".into(),
+            message: None,
+        }
+    }
+
+    #[test]
+    fn loads_antigravity_cache_with_backup_fallback_and_gemini_primary() {
+        let root = std::env::temp_dir().join(format!("agy-cache-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("antigravity-snapshot-cache.json");
+        let backup = path.with_extension("json.bak");
+        let serialized = serde_json::to_vec(&successful_antigravity_snapshot()).unwrap();
+
+        fs::write(&path, &serialized).unwrap();
+        let primary = load_persisted_antigravity_snapshot(&path).unwrap();
+        assert_eq!(primary.status, "stale");
+        assert_eq!(primary.short_window.as_ref().unwrap().remaining_percent, 88.0);
+        assert_eq!(primary.weekly_window.as_ref().unwrap().remaining_percent, 72.0);
+
+        fs::write(&path, b"{corrupted").unwrap();
+        fs::write(&backup, &serialized).unwrap();
+        let recovered = load_persisted_antigravity_snapshot(&path).unwrap();
+        assert_eq!(recovered.status, "stale");
+        assert_eq!(recovered.short_window.as_ref().unwrap().remaining_percent, 88.0);
+
+        fs::remove_file(&path).unwrap();
+        let from_bak_only = load_persisted_antigravity_snapshot(&path).unwrap();
+        assert_eq!(from_bak_only.status, "stale");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recent_antigravity_attempt_coalesces_only_non_forced_within_window() {
+        let failed = ProviderSnapshot::failure_for(
+            "antigravity",
+            "ANTIGRAVITY",
+            "unavailable",
+            "temporary error",
+        );
+        let fresh = (Instant::now(), failed.clone());
+        assert_eq!(
+            recent_antigravity_attempt(Some(&fresh), false).as_ref().map(|item| item.status.as_str()),
+            Some("unavailable")
+        );
+        assert!(recent_antigravity_attempt(Some(&fresh), true).is_none());
+
+        let expired = (Instant::now() - ANTIGRAVITY_FAILURE_COALESCE, failed);
+        assert!(recent_antigravity_attempt(Some(&expired), false).is_none());
     }
 }

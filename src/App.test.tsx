@@ -307,6 +307,32 @@ describe("quota refresh coordination", () => {
     view.unmount();
   });
 
+  it("shows the cached Antigravity snapshot on startup without flashing loading state when preferences resolve first", async () => {
+    const { fetchCachedAntigravitySnapshot } = await import("./lib/bridge");
+    let resolveAgy!: (value: ProviderSnapshot) => void;
+    const cachedAgy: ProviderSnapshot = { ...antigravitySnapshot, status: "stale", message: "Updating latest quota." };
+    vi.mocked(getPreferences).mockResolvedValueOnce({ ...preferences, pinnedProvider: "antigravity" });
+    vi.mocked(fetchSnapshots).mockResolvedValue([snapshot]);
+    vi.mocked(fetchCachedAntigravitySnapshot).mockImplementationOnce(
+      () => new Promise<ProviderSnapshot | null>((resolve) => {
+        window.setTimeout(() => resolve(cachedAgy), 20);
+      }),
+    );
+    vi.mocked(fetchAntigravitySnapshot).mockReturnValueOnce(new Promise<ProviderSnapshot>((resolve) => {
+      resolveAgy = resolve;
+    }));
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("75"));
+    expect(view.container.querySelector(".quota-card--stale")).not.toBeNull();
+    expect(view.container.querySelector(".loading-card")).toBeNull();
+    expect(view.queryByText("正在读取额度")).toBeNull();
+
+    await act(async () => resolveAgy(antigravitySnapshot));
+    await waitFor(() => expect(view.container.querySelector(".quota-card--ok")).not.toBeNull());
+    view.unmount();
+  });
+
   it("shows loading state instead of an error while initial Antigravity fetch is still in flight", async () => {
     let resolveAgy!: (value: ProviderSnapshot) => void;
     vi.mocked(fetchSnapshots).mockResolvedValue([snapshot]);

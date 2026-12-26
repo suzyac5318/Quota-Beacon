@@ -1,7 +1,8 @@
 use std::{
-    io::Read,
+    io::{self, BufRead, BufReader, Read},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -15,7 +16,9 @@ use crate::models::{ModelPoolQuota, ProviderSnapshot, UsageWindow};
 
 const PROVIDER_ID: &str = "antigravity";
 const DISPLAY_NAME: &str = "ANTIGRAVITY";
-const CLI_TIMEOUT: Duration = Duration::from_secs(30);
+const CLI_TIMEOUT: Duration = Duration::from_secs(25);
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(8);
+const COMMAND_CWD_DIR: &str = "quota-beacon-agy-cwd";
 const SHORT_WINDOW_SECONDS: u64 = 18_000;
 const WEEKLY_WINDOW_SECONDS: u64 = 604_800;
 
@@ -286,15 +289,91 @@ pub(crate) fn parse_usage_output(stdout: &str, stderr: &str, success: bool) -> P
     }
 }
 
+enum StdoutEvent {
+    CompleteJson(String),
+    Eof(String),
+}
+
+fn resolve_command_cwd() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(COMMAND_CWD_DIR);
+    if std::fs::create_dir_all(&dir).is_ok() && dir.is_dir() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn try_parse_complete_json(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return None;
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn read_stdout_stream<R: Read>(reader: R, tx: &mpsc::Sender<StdoutEvent>) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut accumulated = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match buf_reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                accumulated.push_str(&line);
+                if let Some(json) = try_parse_complete_json(&accumulated) {
+                    let _ = tx.send(StdoutEvent::CompleteJson(json.to_owned()));
+                    let _ = io::copy(&mut buf_reader, &mut io::sink());
+                    return;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = tx.send(StdoutEvent::Eof(accumulated));
+}
+
+fn reap_child_in_background(
+    mut child: Child,
+    stdout_handle: Option<thread::JoinHandle<()>>,
+    stderr_handle: Option<thread::JoinHandle<String>>,
+) {
+    let _ = thread::Builder::new()
+        .name("agy-reaper".into())
+        .spawn(move || {
+            let started = Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if started.elapsed() >= CHILD_REAP_TIMEOUT {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+            if let Some(handle) = stdout_handle {
+                let _ = handle.join();
+            }
+            if let Some(handle) = stderr_handle {
+                let _ = handle.join();
+            }
+        });
+}
+
 pub(crate) fn fetch_snapshot_blocking() -> ProviderSnapshot {
-    let first = fetch_snapshot_once();
-    if first.status == "ok" || first.status == "signed_out" {
-        return first;
-    }
-    if first.message.as_deref() == Some("Antigravity CLI (agy) is not installed.") {
-        return first;
-    }
-    thread::sleep(Duration::from_millis(600));
     fetch_snapshot_once()
 }
 
@@ -315,6 +394,10 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    if let Some(cwd) = resolve_command_cwd() {
+        command.current_dir(cwd);
+    }
+
     #[cfg(windows)]
     {
         command.creation_flags(CREATE_NO_WINDOW);
@@ -332,11 +415,10 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
         }
     };
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
+    let (tx, rx) = mpsc::channel::<StdoutEvent>();
+    let stdout_handle = child.stdout.take().map(|pipe| {
         thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = pipe.read_to_string(&mut buf);
-            buf
+            read_stdout_stream(pipe, &tx);
         })
     });
     let stderr_handle = child.stderr.take().map(|mut pipe| {
@@ -348,28 +430,78 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
     });
 
     let started = Instant::now();
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
+    let mut early_stdout = None;
+    let mut eof_stdout = None;
+    let mut exited = None;
+    let mut timed_out = false;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(StdoutEvent::CompleteJson(json_text)) => {
+                let candidate = parse_usage_output(&json_text, "", true);
+                if candidate.status == "ok" || candidate.status == "signed_out" {
+                    reap_child_in_background(child, stdout_handle, stderr_handle);
+                    return candidate;
+                }
+                early_stdout = Some(json_text);
+            }
+            Ok(StdoutEvent::Eof(text)) => {
+                eof_stdout = Some(text);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 if started.elapsed() >= CLI_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some(status);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let exit_status = if timed_out {
+        None
+    } else if let Some(status) = exited {
+        Some(status)
+    } else {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if started.elapsed() >= CLI_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
-                thread::sleep(Duration::from_millis(80));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
             }
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    if let Some(handle) = stdout_handle {
+        let _ = handle.join();
+    }
     let stderr = stderr_handle
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
@@ -383,6 +515,7 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
         );
     };
 
+    let stdout = eof_stdout.or(early_stdout).unwrap_or_default();
     parse_usage_output(&stdout, &stderr, status.success())
 }
 
@@ -535,5 +668,54 @@ mod tests {
 
         let empty = parse_usage_output(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#, "", true);
         assert_eq!(empty.status, "unavailable");
+    }
+
+    #[test]
+    fn detects_complete_json_across_single_and_multiline_outputs() {
+        assert_eq!(try_parse_complete_json("{\"ok\":true}\n"), Some("{\"ok\":true}"));
+        assert_eq!(try_parse_complete_json("{\n  \"ok\": true\n}\n"), Some("{\n  \"ok\": true\n}"));
+        assert_eq!(try_parse_complete_json("{\n  \"ok\":"), None);
+        assert_eq!(try_parse_complete_json("plain log line\n"), None);
+    }
+
+    struct BlockingAfterFirstLineReader {
+        first_chunk: Option<Vec<u8>>,
+        release_rx: mpsc::Receiver<()>,
+    }
+
+    impl Read for BlockingAfterFirstLineReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(chunk) = self.first_chunk.take() {
+                let len = chunk.len().min(buf.len());
+                buf[..len].copy_from_slice(&chunk[..len]);
+                return Ok(len);
+            }
+            let _ = self.release_rx.recv();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn read_stdout_stream_emits_complete_json_before_eof() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let reader = BlockingAfterFirstLineReader {
+            first_chunk: Some(b"{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[]}}}\n".to_vec()),
+            release_rx,
+        };
+
+        let worker = thread::spawn(move || {
+            read_stdout_stream(reader, &event_tx);
+        });
+
+        match event_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(StdoutEvent::CompleteJson(json)) => {
+                assert_eq!(json, "{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[]}}}");
+            }
+            _ => panic!("expected CompleteJson before EOF"),
+        }
+
+        let _ = release_tx.send(());
+        worker.join().unwrap();
     }
 }
