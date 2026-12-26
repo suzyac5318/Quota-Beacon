@@ -2,6 +2,11 @@
 
 本文件记录本仓库可核实的版本与开发里程碑。未创建 Git 提交或标签的工作统一标记为“未发布”，不追溯虚构版本号。
 
+## 1.11.10 — 2026-12-26
+
+- 调整反重力（Antigravity）展开卡片 `Gemini 5h` 与 `Claude 5h` 两列为左上对齐：顶行标签与右侧 `Gemini 周剩余` / `Gemini weekly` 齐平，左侧 `Gemini 5h` 与主数字左端严格对齐下方额度进度条左端且不越界。
+- 将 `letter-spacing: -.05em` 直接应用于 `.quota-card--antigravity .primary-metric span` 并调整三列轨道为 `90px minmax(0, 1fr) 74px`，使左右两个 `100%` 宽度完全一致（`85.17px`）、零溢列且左右间距均衡（约 `11px`），同时保持中英文切换零位移。
+
 ## 1.11.9 — 2026-12-26
 
 - 优化 Codex 启动速度与首屏秒显：启动时预载账号绑定的 Codex 磁盘缓存（含 `.json.bak` 损坏兜底）并允许启动缓存跨越 30 分钟久闭限制先行展示，后台立即并发预热真实额度请求（`connect_timeout` 5s、`usage` JSON 解析与 credits 200ms 宽限期完全重叠）并推送 `snapshots-updated`，首次前端刷新直接复用预热结果避免重复请求与锁冲突。
