@@ -2,6 +2,11 @@
 
 本文件记录本仓库可核实的版本与开发里程碑。未创建 Git 提交或标签的工作统一标记为“未发布”，不追溯虚构版本号。
 
+## 1.11.11 — 2026-12-26
+
+- 放大反重力（Antigravity）展开卡片 `Gemini 5h` 与 `Claude 5h` 主数字至 `54px`（`%` 为 `17px`、`margin-left: 1px`），并将列内标签与数字间距调优至 `10px`，增强主视觉分量并均衡上下留白。
+- 统一双 5h 数字为 `font-variant-numeric: proportional-nums` 与 `letter-spacing: -.06em`，消除 `100%` 中 `1` 与 `0` 的宽距；在 `90px minmax(0, 1fr) 74px` 轨道内左右 `100%` 完全同宽（`87.38px`）、零溢列且间距对称（`8.62px` / `9.17px`），保持中英文切换零位移。
+
 ## 1.11.10 — 2026-12-26
 
 - 调整反重力（Antigravity）展开卡片 `Gemini 5h` 与 `Claude 5h` 两列为左上对齐：顶行标签与右侧 `Gemini 周剩余` / `Gemini weekly` 齐平，左侧 `Gemini 5h` 与主数字左端严格对齐下方额度进度条左端且不越界。

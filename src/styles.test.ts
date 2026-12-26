@@ -38,6 +38,7 @@ describe("antigravity metric row alignment", () => {
     expect(metricRow).toContain("align-items: start");
 
     const blocks = rule(".pool-primary-block, .pool-claude-short");
+    expect(blocks).toContain("gap: 10px");
     expect(blocks).toContain("justify-content: flex-start");
     expect(blocks).toContain("align-items: flex-start");
     expect(rule(".pool-claude-short")).toContain("justify-self: start");
@@ -45,6 +46,23 @@ describe("antigravity metric row alignment", () => {
     const primaryMetric = rule(".quota-card--antigravity .primary-metric");
     expect(primaryMetric).toContain("margin: 0");
     expect(primaryMetric).not.toMatch(/margin-left:\s*-/);
-    expect(rule(".quota-card--antigravity .primary-metric span")).toContain("letter-spacing: -.05em");
+
+    const primarySpan = rule(".quota-card--antigravity .primary-metric span");
+    expect(primarySpan).toContain("font-size: 54px");
+    expect(primarySpan).toContain("letter-spacing: -.06em");
+    expect(primarySpan).toContain("font-variant-numeric: proportional-nums");
+
+    const claudeStrong = rule(".pool-claude-short strong");
+    expect(claudeStrong).toContain("font-size: 54px");
+    expect(claudeStrong).toContain("letter-spacing: -.06em");
+    expect(claudeStrong).toContain("font-variant-numeric: proportional-nums");
+
+    const primarySmall = rule(".quota-card--antigravity .primary-metric small");
+    expect(primarySmall).toContain("margin-left: 1px");
+    expect(primarySmall).toContain("font-size: 17px");
+
+    const claudeSmall = rule(".pool-claude-short strong small");
+    expect(claudeSmall).toContain("margin-left: 1px");
+    expect(claudeSmall).toContain("font-size: 17px");
   });
 });
