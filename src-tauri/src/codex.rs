@@ -393,11 +393,6 @@ async fn fetch_snapshot_with_auth(client: &reqwest::Client, auth: Auth) -> Provi
         }
     };
     let credits_deadline = tokio::time::Instant::now() + OPTIONAL_CREDITS_GRACE;
-    if credits_result.is_none() {
-        credits_result = tokio::time::timeout_at(credits_deadline, &mut credits_request)
-            .await
-            .ok();
-    }
 
     let usage_response = match usage_result {
         Ok(response) if response.status().is_success() => response,
@@ -416,6 +411,11 @@ async fn fetch_snapshot_with_auth(client: &reqwest::Client, auth: Auth) -> Provi
             )
         }
     };
+    if credits_result.is_none() {
+        credits_result = tokio::time::timeout_at(credits_deadline, &mut credits_request)
+            .await
+            .ok();
+    }
     let rate_limit = usage
         .get("rate_limit")
         .or_else(|| usage.get("rateLimit"))

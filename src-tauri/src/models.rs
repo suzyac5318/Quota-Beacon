@@ -46,7 +46,7 @@ pub struct TokenUsageSummary {
     pub updated_at: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationTokenUsage {
     pub conversation_id: Option<String>,

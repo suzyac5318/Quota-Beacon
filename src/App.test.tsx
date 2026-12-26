@@ -57,7 +57,11 @@ const antigravitySnapshot: ProviderSnapshot = {
 
 const accountHarness = vi.hoisted(() => ({
   handlers: null as null | { onSwitched?: () => void; onClosed?: () => void; onError?: (message: string) => void },
-  desktopHandlers: null as null | { onRefresh: (mode: "auto" | "manual" | "account-relogin") => void; onFocusLost: () => void },
+  desktopHandlers: null as null | {
+    onRefresh: (mode: "auto" | "manual" | "account-relogin") => void;
+    onFocusLost: () => void;
+    onSnapshotsUpdated?: (values: ProviderSnapshot[]) => void;
+  },
 }));
 
 vi.mock("./lib/accounts", () => ({
@@ -76,6 +80,7 @@ vi.mock("./lib/bridge", () => ({
   fetchAntigravitySnapshot: vi.fn(async () => antigravitySnapshot),
   fetchCachedAntigravitySnapshot: vi.fn(async () => null),
   fetchCachedSnapshots: vi.fn(async () => []),
+  fetchConversationTokenUsage: vi.fn(async () => ({ conversationId: null, totalTokens: null })),
   fetchSnapshots: vi.fn(),
   fetchTokenUsage: vi.fn(async () => ({
     inputTokens: 0,
@@ -87,7 +92,11 @@ vi.mock("./lib/bridge", () => ({
     updatedAt: new Date().toISOString(),
   })),
   getPreferences: vi.fn(async () => preferences),
-  listenDesktopEvents: vi.fn(async (handlers: { onRefresh: (mode: "auto" | "manual" | "account-relogin") => void; onFocusLost: () => void }) => {
+  listenDesktopEvents: vi.fn(async (handlers: {
+    onRefresh: (mode: "auto" | "manual" | "account-relogin") => void;
+    onFocusLost: () => void;
+    onSnapshotsUpdated?: (values: ProviderSnapshot[]) => void;
+  }) => {
     accountHarness.desktopHandlers = handlers;
     return () => {};
   }),
@@ -180,6 +189,26 @@ describe("quota refresh coordination", () => {
 
     await act(async () => resolveSnapshots([snapshot]));
     await waitFor(() => expect(view.container.querySelector(".quota-card--ok")).not.toBeNull());
+    view.unmount();
+  });
+
+  it("applies prewarmed Codex snapshot pushes and initial conversation usage on startup", async () => {
+    const { fetchCachedSnapshots, fetchConversationTokenUsage } = await import("./lib/bridge");
+    vi.mocked(fetchCachedSnapshots).mockResolvedValueOnce([{ ...snapshot, status: "stale", message: "Updating latest quota." }]);
+    vi.mocked(fetchConversationTokenUsage).mockResolvedValueOnce({ conversationId: "thread-live", totalTokens: 12_345 });
+    vi.mocked(fetchSnapshots).mockReturnValueOnce(new Promise<ProviderSnapshot[]>(() => {}));
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.container.querySelector(".quota-card--stale")).not.toBeNull());
+    await waitFor(() => expect(view.container.querySelector(".token-current strong")?.textContent).toBe("12.3K"));
+    await waitFor(() => expect(accountHarness.desktopHandlers?.onSnapshotsUpdated).toBeTypeOf("function"));
+
+    act(() => accountHarness.desktopHandlers?.onSnapshotsUpdated?.([{
+      ...snapshot,
+      shortWindow: { ...snapshot.shortWindow!, remainingPercent: 88 },
+    }]));
+    await waitFor(() => expect(view.container.querySelector(".quota-card--ok")).not.toBeNull());
+    expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("88");
     view.unmount();
   });
 

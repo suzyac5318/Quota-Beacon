@@ -91,55 +91,61 @@ if (typeof window !== "undefined" && isTauri()) {
 
 export async function fetchSnapshots(force = false): Promise<ProviderSnapshot[]> {
   if (!isTauri()) return [mockSnapshot];
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<ProviderSnapshot[]>(force ? "refresh_snapshots" : "get_snapshots");
 }
 
 export async function fetchCachedSnapshots(): Promise<ProviderSnapshot[]> {
   if (!isTauri()) return [];
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<ProviderSnapshot[]>("get_cached_snapshots");
 }
 
 export async function fetchAntigravitySnapshot(force = false): Promise<ProviderSnapshot> {
   if (!isTauri()) return mockAntigravitySnapshot;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<ProviderSnapshot>("get_antigravity_snapshot", { force });
 }
 
 export async function fetchCachedAntigravitySnapshot(): Promise<ProviderSnapshot | null> {
   if (!isTauri()) return null;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<ProviderSnapshot | null>("get_cached_antigravity_snapshot");
 }
 
 export async function fetchTokenUsage(): Promise<TokenUsageSummary> {
   if (!isTauri()) return mockTokenUsage;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<TokenUsageSummary>("get_token_usage");
+}
+
+export async function fetchConversationTokenUsage(): Promise<ConversationTokenUsage> {
+  if (!isTauri()) return { conversationId: null, totalTokens: null };
+  const { invoke } = await getCoreApi();
+  return invoke<ConversationTokenUsage>("get_conversation_token_usage");
 }
 
 export async function getPreferences(): Promise<WidgetPreferences> {
   if (!isTauri()) return defaultPreferences;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<WidgetPreferences>("get_preferences");
 }
 
 export async function updatePreferences(value: WidgetPreferences): Promise<void> {
   if (!isTauri()) return;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   await invoke("set_preferences", { preferences: value });
 }
 
 export async function setClickThrough(locked: boolean): Promise<WidgetPreferences> {
   if (!isTauri()) return { ...defaultPreferences, locked };
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<WidgetPreferences>("set_widget_locked", { locked });
 }
 
 export async function setAlwaysOnTop(alwaysOnTop: boolean): Promise<WidgetPreferences> {
   if (!isTauri()) return { ...defaultPreferences, alwaysOnTop };
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<WidgetPreferences>("set_widget_always_on_top", { alwaysOnTop });
 }
 
@@ -221,31 +227,31 @@ export async function syncWidgetCssScale(cssViewportWidth: number): Promise<void
 
 export async function openPalettePreview(percent: number): Promise<void> {
   if (!isTauri()) return;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   await invoke("open_palette_preview", { percent });
 }
 
 export async function updatePalettePreview(percent: number): Promise<void> {
   if (!isTauri()) return;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   await invoke("update_palette_preview", { percent });
 }
 
 export async function updatePaletteColors(colors: readonly string[]): Promise<void> {
   if (!isTauri()) return;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   await invoke("update_palette_colors", { colors: [...colors] });
 }
 
 export async function savePaletteColors(colors: readonly string[]): Promise<WidgetPreferences> {
   if (!isTauri()) return { ...defaultPreferences, paletteColors: [...colors] };
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   return invoke<WidgetPreferences>("save_palette_colors", { colors: [...colors] });
 }
 
 export async function closePalettePreview(): Promise<void> {
   if (!isTauri()) return;
-  const { invoke } = await import("@tauri-apps/api/core");
+  const { invoke } = await getCoreApi();
   await invoke("close_palette_preview");
 }
 
@@ -256,9 +262,11 @@ export async function listenPalettePreview(handlers: {
 }): Promise<() => void> {
   if (!isTauri()) return () => undefined;
   const { listen } = await import("@tauri-apps/api/event");
-  const unlistenChanged = await listen<number>("palette-preview-changed", (event) => handlers.onChanged(event.payload));
-  const unlistenColors = await listen<string[]>("palette-colors-changed", (event) => handlers.onColorsChanged(event.payload));
-  const unlistenClosed = await listen("palette-preview-closed", handlers.onClosed);
+  const [unlistenChanged, unlistenColors, unlistenClosed] = await Promise.all([
+    listen<number>("palette-preview-changed", (event) => handlers.onChanged(event.payload)),
+    listen<string[]>("palette-colors-changed", (event) => handlers.onColorsChanged(event.payload)),
+    listen("palette-preview-closed", handlers.onClosed),
+  ]);
   return () => { unlistenChanged(); unlistenColors(); unlistenClosed(); };
 }
 
@@ -270,10 +278,12 @@ export async function listenPaletteController(handlers: {
 }): Promise<() => void> {
   if (!isTauri()) return () => undefined;
   const { listen } = await import("@tauri-apps/api/event");
-  const unlistenOpened = await listen<PaletteSessionPayload>("palette-preview-opened", (event) => handlers.onOpened(event.payload));
-  const unlistenClosing = await listen("palette-preview-closing", handlers.onClosing);
-  const unlistenColors = await listen<string[]>("palette-colors-changed", (event) => handlers.onColorsChanged(event.payload));
-  const unlistenPercent = await listen<number>("palette-preview-changed", (event) => handlers.onPercentChanged?.(event.payload));
+  const [unlistenOpened, unlistenClosing, unlistenColors, unlistenPercent] = await Promise.all([
+    listen<PaletteSessionPayload>("palette-preview-opened", (event) => handlers.onOpened(event.payload)),
+    listen("palette-preview-closing", handlers.onClosing),
+    listen<string[]>("palette-colors-changed", (event) => handlers.onColorsChanged(event.payload)),
+    listen<number>("palette-preview-changed", (event) => handlers.onPercentChanged?.(event.payload)),
+  ]);
   return () => { unlistenOpened(); unlistenClosing(); unlistenColors(); unlistenPercent(); };
 }
 
@@ -283,15 +293,33 @@ export async function listenDesktopEvents(handlers: {
   onFocusLost: () => void;
   onConversationTokenUsage: (value: ConversationTokenUsage) => void;
   onAntigravitySnapshot?: (value: ProviderSnapshot) => void;
+  onSnapshotsUpdated?: (values: ProviderSnapshot[]) => void;
 }): Promise<() => void> {
   if (!isTauri()) return () => undefined;
   const { listen } = await import("@tauri-apps/api/event");
-  const unlistenPreferences = await listen<WidgetPreferences>("preferences-changed", (event) => handlers.onPreferences(event.payload));
-  const unlistenRefresh = await listen<RefreshRequestMode>("refresh-requested", (event) => {
-    handlers.onRefresh(normalizeRefreshRequestMode(event.payload));
-  });
-  const unlistenFocusLost = await listen("widget-focus-lost", handlers.onFocusLost);
-  const unlistenConversationTokenUsage = await listen<ConversationTokenUsage>("conversation-token-usage", (event) => handlers.onConversationTokenUsage(event.payload));
-  const unlistenAntigravity = await listen<ProviderSnapshot>("antigravity-snapshot-updated", (event) => handlers.onAntigravitySnapshot?.(event.payload));
-  return () => { unlistenPreferences(); unlistenRefresh(); unlistenFocusLost(); unlistenConversationTokenUsage(); unlistenAntigravity(); };
+  const [
+    unlistenPreferences,
+    unlistenRefresh,
+    unlistenFocusLost,
+    unlistenConversationTokenUsage,
+    unlistenAntigravity,
+    unlistenSnapshots,
+  ] = await Promise.all([
+    listen<WidgetPreferences>("preferences-changed", (event) => handlers.onPreferences(event.payload)),
+    listen<RefreshRequestMode>("refresh-requested", (event) => {
+      handlers.onRefresh(normalizeRefreshRequestMode(event.payload));
+    }),
+    listen("widget-focus-lost", handlers.onFocusLost),
+    listen<ConversationTokenUsage>("conversation-token-usage", (event) => handlers.onConversationTokenUsage(event.payload)),
+    listen<ProviderSnapshot>("antigravity-snapshot-updated", (event) => handlers.onAntigravitySnapshot?.(event.payload)),
+    listen<ProviderSnapshot[]>("snapshots-updated", (event) => handlers.onSnapshotsUpdated?.(event.payload)),
+  ]);
+  return () => {
+    unlistenPreferences();
+    unlistenRefresh();
+    unlistenFocusLost();
+    unlistenConversationTokenUsage();
+    unlistenAntigravity();
+    unlistenSnapshots();
+  };
 }

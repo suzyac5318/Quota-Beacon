@@ -53,6 +53,29 @@ describe("QuotaCard content layers", () => {
     expect(view.container.querySelector(".token-current strong")?.textContent).toBe("0");
   });
 
+  it("keeps an older Codex startup cache visible while warming, but still expires failed stale data", () => {
+    const oldUpdatedAt = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    const props = { preferences, providerCount: 1, compact: false, ...callbacks };
+    const warmingSnapshot: ProviderSnapshot = {
+      ...snapshot,
+      updatedAt: oldUpdatedAt,
+      status: "stale",
+      message: "Updating latest quota.",
+    };
+    const view = render(<QuotaCard {...props} snapshot={warmingSnapshot} />);
+    expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("72");
+    expect(view.container.querySelector(".error-state")).toBeNull();
+
+    const failedSnapshot: ProviderSnapshot = {
+      ...snapshot,
+      updatedAt: oldUpdatedAt,
+      status: "stale",
+      message: "Refresh failed. Please try again later.",
+    };
+    view.rerender(<QuotaCard {...props} snapshot={failedSnapshot} />);
+    expect(view.container.querySelector(".error-state")).not.toBeNull();
+  });
+
   it("keeps collapsed and expanded content mounted while the card reverses direction", () => {
     vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true })));
     const conversationTokenUsage = { conversationId: "thread-1", totalTokens: 12_345 };

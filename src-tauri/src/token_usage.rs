@@ -1,17 +1,20 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::models::{ConversationTokenUsage, TokenUsageSummary};
 
-#[derive(Clone, Default)]
+const TOKEN_USAGE_CACHE_SCHEMA_VERSION: u8 = 1;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct SessionUsage {
     session_id: String,
     has_session_meta: bool,
@@ -22,37 +25,130 @@ struct SessionUsage {
     total_tokens: u64,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct FileFingerprint {
-    len: u64,
-    modified: Option<SystemTime>,
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+struct SavedTimestamp {
+    secs: u64,
+    nanos: u32,
 }
 
-#[derive(Clone)]
+impl SavedTimestamp {
+    fn from_system_time(time: SystemTime) -> Option<Self> {
+        let duration = time.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self {
+            secs: duration.as_secs(),
+            nanos: duration.subsec_nanos(),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<SavedTimestamp>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 struct CachedSessionFile {
     fingerprint: FileFingerprint,
     parsed_len: u64,
     usage: SessionUsage,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct DbFingerprint {
     main: FileFingerprint,
     wal: Option<FileFingerprint>,
 }
 
-#[derive(Default)]
-pub struct TokenUsageCache {
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedTokenUsageCache {
+    schema_version: u8,
     files: HashMap<PathBuf, CachedSessionFile>,
     state_dbs: HashMap<PathBuf, DbFingerprint>,
     sessions: HashMap<String, SessionUsage>,
+}
+
+#[derive(Default)]
+pub struct TokenUsageCache {
+    cache_path: Option<PathBuf>,
+    files: HashMap<PathBuf, CachedSessionFile>,
+    state_dbs: HashMap<PathBuf, DbFingerprint>,
+    sessions: HashMap<String, SessionUsage>,
+}
+
+fn parse_persisted_cache(raw: &[u8]) -> Option<PersistedTokenUsageCache> {
+    let parsed = serde_json::from_slice::<PersistedTokenUsageCache>(raw).ok()?;
+    (parsed.schema_version == TOKEN_USAGE_CACHE_SCHEMA_VERSION).then_some(parsed)
+}
+
+fn persist_cache(path: &Path, snapshot: &PersistedTokenUsageCache) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|_| "failed to create token usage cache directory".to_string())?;
+    }
+    let serialized = serde_json::to_vec(snapshot)
+        .map_err(|_| "failed to serialize token usage cache".to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    let backup = path.with_extension("json.bak");
+    let mut file = fs::File::create(&temporary)
+        .map_err(|_| "failed to create temporary token usage cache".to_string())?;
+    file.write_all(&serialized)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "failed to write token usage cache".to_string())?;
+    if path.exists() {
+        let _ = fs::remove_file(&backup);
+        fs::rename(path, &backup)
+            .map_err(|_| "failed to back up token usage cache".to_string())?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::rename(&backup, path);
+        return Err(format!("failed to commit token usage cache: {error}"));
+    }
+    Ok(())
+}
+
+impl TokenUsageCache {
+    pub fn load(path: PathBuf) -> Self {
+        let backup = path.with_extension("json.bak");
+        let loaded = fs::read(&path)
+            .ok()
+            .and_then(|raw| parse_persisted_cache(&raw))
+            .or_else(|| fs::read(&backup).ok().and_then(|raw| parse_persisted_cache(&raw)));
+        if let Some(parsed) = loaded {
+            Self {
+                cache_path: Some(path),
+                files: parsed.files,
+                state_dbs: parsed.state_dbs,
+                sessions: parsed.sessions,
+            }
+        } else {
+            Self {
+                cache_path: Some(path),
+                ..Self::default()
+            }
+        }
+    }
+
+    fn snapshot_for_persist(&self) -> Option<(PathBuf, PersistedTokenUsageCache)> {
+        let path = self.cache_path.clone()?;
+        Some((
+            path,
+            PersistedTokenUsageCache {
+                schema_version: TOKEN_USAGE_CACHE_SCHEMA_VERSION,
+                files: self.files.clone(),
+                state_dbs: self.state_dbs.clone(),
+                sessions: self.sessions.clone(),
+            },
+        ))
+    }
 }
 
 fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     let metadata = fs::metadata(path).ok()?;
     Some(FileFingerprint {
         len: metadata.len(),
-        modified: metadata.modified().ok(),
+        modified: metadata.modified().ok().and_then(SavedTimestamp::from_system_time),
     })
 }
 
@@ -361,6 +457,12 @@ fn read_tokens(value: &Value) -> SessionUsage {
 }
 
 fn apply_session_line(line: &str, usage: &mut SessionUsage) -> bool {
+    if line.ends_with('\n')
+        && !line.contains("total_token_usage")
+        && (usage.has_session_meta || !line.contains("session_meta"))
+    {
+        return true;
+    }
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return false;
     };
@@ -512,55 +614,83 @@ fn scan_home(cache: &Mutex<TokenUsageCache>, home: &Path) -> Result<TokenUsageSu
     }
     let active_paths: HashSet<PathBuf> = paths.iter().cloned().collect();
     let active_dbs: HashSet<PathBuf> = state_dbs.iter().cloned().collect();
-    let mut cache = cache
-        .lock()
-        .map_err(|_| "Token usage cache is unavailable.".to_string())?;
-    cache.files.retain(|path, _| active_paths.contains(path));
-    cache.state_dbs.retain(|path, _| active_dbs.contains(path));
-
-    for db_path in state_dbs {
-        let Some(fingerprint) = db_fingerprint(&db_path) else {
-            continue;
-        };
-        if cache.state_dbs.get(&db_path) == Some(&fingerprint) {
-            continue;
+    let (summary, persist_target) = {
+        let mut cache = cache
+            .lock()
+            .map_err(|_| "Token usage cache is unavailable.".to_string())?;
+        let mut dirty = false;
+        let files_before = cache.files.len();
+        cache.files.retain(|path, _| active_paths.contains(path));
+        if cache.files.len() != files_before {
+            dirty = true;
         }
-        if let Some(rows) = state_db::read_thread_tokens(&db_path) {
-            for (session_id, total_tokens) in rows {
-                let usage = SessionUsage {
-                    session_id,
-                    has_session_meta: true,
-                    total_tokens,
-                    ..SessionUsage::default()
-                };
-                retain_greatest_session_usage(&mut cache.sessions, &usage);
+        let dbs_before = cache.state_dbs.len();
+        cache.state_dbs.retain(|path, _| active_dbs.contains(path));
+        if cache.state_dbs.len() != dbs_before {
+            dirty = true;
+        }
+
+        for db_path in state_dbs {
+            let Some(fingerprint) = db_fingerprint(&db_path) else {
+                continue;
+            };
+            if cache.state_dbs.get(&db_path) == Some(&fingerprint) {
+                continue;
             }
-            cache.state_dbs.insert(db_path, fingerprint);
+            if let Some(rows) = state_db::read_thread_tokens(&db_path) {
+                for (session_id, total_tokens) in rows {
+                    let usage = SessionUsage {
+                        session_id,
+                        has_session_meta: true,
+                        total_tokens,
+                        ..SessionUsage::default()
+                    };
+                    retain_greatest_session_usage(&mut cache.sessions, &usage);
+                }
+                cache.state_dbs.insert(db_path, fingerprint);
+                dirty = true;
+            }
         }
-    }
 
-    for path in paths {
-        if let Some(refreshed) = refresh_cached_file(&path, cache.files.get(&path)) {
-            cache.files.insert(path, refreshed);
+        for path in paths {
+            let previous = cache.files.get(&path);
+            let previous_fp = previous.map(|cached| cached.fingerprint.clone());
+            if let Some(refreshed) = refresh_cached_file(&path, previous) {
+                if previous_fp.as_ref() != Some(&refreshed.fingerprint) {
+                    dirty = true;
+                }
+                cache.files.insert(path, refreshed);
+            }
         }
-    }
 
-    let refreshed_sessions: Vec<SessionUsage> = cache
-        .files
-        .values()
-        .map(|cached| cached.usage.clone())
-        .collect();
-    for usage in &refreshed_sessions {
-        retain_greatest_session_usage(&mut cache.sessions, usage);
-    }
+        let refreshed_sessions: Vec<SessionUsage> = cache
+            .files
+            .values()
+            .map(|cached| cached.usage.clone())
+            .collect();
+        for usage in &refreshed_sessions {
+            retain_greatest_session_usage(&mut cache.sessions, usage);
+        }
 
-    let mut summary = TokenUsageSummary {
-        session_count: cache.sessions.len() as u64,
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        ..TokenUsageSummary::default()
+        let mut summary = TokenUsageSummary {
+            session_count: cache.sessions.len() as u64,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            ..TokenUsageSummary::default()
+        };
+        for usage in cache.sessions.values() {
+            add_usage(&mut summary, usage);
+        }
+        let persist_target = if dirty {
+            cache.snapshot_for_persist()
+        } else {
+            None
+        };
+        (summary, persist_target)
     };
-    for usage in cache.sessions.values() {
-        add_usage(&mut summary, usage);
+    if let Some((path, snapshot)) = persist_target {
+        if let Err(error) = persist_cache(&path, &snapshot) {
+            eprintln!("{error}");
+        }
     }
     Ok(summary)
 }
@@ -832,5 +962,84 @@ mod tests {
         assert_eq!(second.input_tokens, 250);
 
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn prefilter_skips_unrelated_complete_lines_and_keeps_partial_lines_retryable() {
+        let mut usage = super::SessionUsage {
+            session_id: "fallback".into(),
+            ..super::SessionUsage::default()
+        };
+        // Complete unrelated line (even malformed JSON) should be skipped without parsing.
+        assert!(super::apply_session_line("not-json unrelated payload\n", &mut usage));
+        assert!(!usage.has_session_meta);
+        // Partial unrelated line without newline must still fail JSON parse so reader retries.
+        assert!(!super::apply_session_line("{\"type\":\"session_me", &mut usage));
+        assert!(super::apply_session_line(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"real-id\"}}\n",
+            &mut usage
+        ));
+        assert_eq!(usage.session_id, "real-id");
+        assert!(usage.has_session_meta);
+        assert!(super::apply_session_line(
+            "{\"type\":\"event_msg\",\"payload\":{\"info\":{\"total_token_usage\":{\"input_tokens\":50,\"total_tokens\":60}}}}\n",
+            &mut usage
+        ));
+        assert_eq!(usage.input_tokens, 50);
+        assert_eq!(usage.total_tokens, 60);
+    }
+
+    #[test]
+    fn persists_and_recovers_token_usage_cache_across_restarts() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after the Unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "quota-beacon-token-persist-{}-{unique}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let session_path = sessions.join("session-1.jsonl");
+        fs::write(&session_path, SESSION_LOG).unwrap();
+
+        let cache_path = root.join("token-usage-cache.json");
+        let first_cache = Mutex::new(TokenUsageCache::load(cache_path.clone()));
+        let first = scan_home(&first_cache, &home).expect("initial persisted scan should succeed");
+        assert_eq!(first.total_tokens, 270);
+        assert!(cache_path.exists());
+
+        // Fresh process reload hits cached file fingerprint and returns identical summary.
+        let reloaded_cache = Mutex::new(TokenUsageCache::load(cache_path.clone()));
+        {
+            let guard = reloaded_cache.lock().unwrap();
+            assert_eq!(guard.files.len(), 1);
+            assert_eq!(guard.sessions.get("session-1").map(|u| u.total_tokens), Some(270));
+        }
+        let reloaded = scan_home(&reloaded_cache, &home).expect("reloaded scan should succeed");
+        assert_eq!(reloaded.total_tokens, 270);
+        assert_eq!(reloaded.input_tokens, 250);
+
+        // Trigger a second persist so .json.bak holds a valid copy, then corrupt main file.
+        let mut file = fs::OpenOptions::new().append(true).open(&session_path).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"event_msg","payload":{{"info":{{"total_token_usage":{{"input_tokens":300,"total_tokens":340}}}}}}}}"#
+        )
+        .unwrap();
+        file.sync_all().unwrap();
+        let updated = scan_home(&reloaded_cache, &home).expect("updated scan should persist backup");
+        assert_eq!(updated.total_tokens, 340);
+        assert!(cache_path.with_extension("json.bak").exists());
+
+        fs::write(&cache_path, b"{broken").unwrap();
+        let recovered_cache = Mutex::new(TokenUsageCache::load(cache_path));
+        let recovered = scan_home(&recovered_cache, &home).expect("backup recovery scan should succeed");
+        assert_eq!(recovered.total_tokens, 340);
+        assert_eq!(recovered.input_tokens, 300);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

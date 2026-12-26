@@ -10,10 +10,10 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -34,6 +34,8 @@ struct AppState {
     preferences: Mutex<WidgetPreferences>,
     preferences_path: PathBuf,
     fetch_lock: tokio::sync::Mutex<()>,
+    startup_snapshot_cache: Mutex<Option<(String, Vec<ProviderSnapshot>)>>,
+    startup_prewarm_consumed: AtomicBool,
     snapshot_cache: Mutex<Option<(Instant, Option<String>, Vec<ProviderSnapshot>)>>,
     snapshot_cache_path: PathBuf,
     antigravity_fetch_lock: tokio::sync::Mutex<()>,
@@ -44,6 +46,7 @@ struct AppState {
     account_generation: AtomicU64,
     observed_login: Mutex<Option<std::time::SystemTime>>,
     token_usage_cache: Arc<Mutex<token_usage::TokenUsageCache>>,
+    latest_conversation_usage: Arc<Mutex<models::ConversationTokenUsage>>,
     palette_generation: AtomicU64,
     account_vault: Mutex<account_vault::AccountVault>,
     account_switch_lock: tokio::sync::Mutex<()>,
@@ -88,14 +91,24 @@ fn decode_persisted_snapshots(raw: &[u8], account_id: &str) -> Vec<ProviderSnaps
     snapshots_for_startup(&cache.snapshots)
 }
 
+fn load_persisted_snapshots_for_account(path: &Path, account_id: &str) -> Vec<ProviderSnapshot> {
+    let backup = path.with_extension("json.bak");
+    for candidate in [path, backup.as_path()] {
+        if let Ok(raw) = fs::read(candidate) {
+            let decoded = decode_persisted_snapshots(&raw, account_id);
+            if !decoded.is_empty() {
+                return decoded;
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn load_persisted_snapshots(path: &PathBuf) -> Vec<ProviderSnapshot> {
     let Ok(identity) = codex::current_credential_identity() else {
         return Vec::new();
     };
-    fs::read(path)
-        .ok()
-        .map(|raw| decode_persisted_snapshots(&raw, &identity.account_id))
-        .unwrap_or_default()
+    load_persisted_snapshots_for_account(path, &identity.account_id)
 }
 
 fn persist_successful_snapshots(path: &PathBuf, account_id: &str, values: &[ProviderSnapshot]) -> Result<(), String> {
@@ -138,15 +151,31 @@ fn clear_persisted_snapshots(state: &AppState) {
     let _ = fs::remove_file(state.snapshot_cache_path.with_extension("json.bak"));
 }
 
+fn clear_codex_caches(state: &AppState) {
+    if let Ok(mut cache) = state.snapshot_cache.lock() {
+        *cache = None;
+    }
+    if let Ok(mut startup_cache) = state.startup_snapshot_cache.lock() {
+        *startup_cache = None;
+    }
+}
+
 fn current_account_id() -> Option<String> {
     codex::current_credential_identity().ok().map(|identity| identity.account_id)
 }
 
-fn cached_snapshots(state: &AppState, ttl: Option<Duration>) -> Option<Vec<ProviderSnapshot>> {
+fn cached_snapshots(
+    state: &AppState,
+    ttl: Option<Duration>,
+    only_ok: bool,
+) -> Option<Vec<ProviderSnapshot>> {
     let account_id = current_account_id();
     let cache = state.snapshot_cache.lock().ok()?;
     let (time, cached_account_id, values) = cache.as_ref()?;
     if cached_account_id != &account_id || ttl.is_some_and(|ttl| time.elapsed() >= ttl) {
+        return None;
+    }
+    if only_ok && (values.is_empty() || values.iter().any(|item| item.status != "ok")) {
         return None;
     }
     Some(values.clone())
@@ -219,18 +248,13 @@ async fn fetch_current_account_snapshots(state: &AppState) -> Vec<ProviderSnapsh
 }
 
 async fn fetch_snapshots_uncached(state: &State<'_, AppState>) -> Vec<ProviderSnapshot> {
-    let _guard = match state.fetch_lock.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            if let Some(values) = cached_snapshots(state.inner(), None) {
-                return values;
-            }
-            return vec![ProviderSnapshot::failure(
-                "unavailable",
-                "Quota refresh is already running.",
-            )];
+    const STARTUP_PREWARM_REUSE_TTL: Duration = Duration::from_secs(10);
+    let _guard = state.fetch_lock.lock().await;
+    if !state.startup_prewarm_consumed.swap(true, Ordering::SeqCst) {
+        if let Some(values) = cached_snapshots(state.inner(), Some(STARTUP_PREWARM_REUSE_TTL), true) {
+            return values;
         }
-    };
+    }
     fetch_current_account_snapshots(state.inner()).await
 }
 
@@ -279,22 +303,11 @@ fn persist_preferences(path: &PathBuf, value: &WidgetPreferences) -> Result<(), 
 #[tauri::command]
 async fn get_snapshots(state: State<'_, AppState>) -> Result<Vec<ProviderSnapshot>, String> {
     const CACHE_TTL: Duration = Duration::from_secs(30);
-    if let Some(values) = cached_snapshots(state.inner(), Some(CACHE_TTL)) {
+    if let Some(values) = cached_snapshots(state.inner(), Some(CACHE_TTL), false) {
         return Ok(values);
     }
-    let _guard = match state.fetch_lock.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            if let Some(values) = cached_snapshots(state.inner(), None) {
-                return Ok(values);
-            }
-            return Ok(vec![ProviderSnapshot::failure(
-                "unavailable",
-                "Quota refresh is already running.",
-            )]);
-        }
-    };
-    if let Some(values) = cached_snapshots(state.inner(), Some(CACHE_TTL)) {
+    let _guard = state.fetch_lock.lock().await;
+    if let Some(values) = cached_snapshots(state.inner(), Some(CACHE_TTL), false) {
         return Ok(values);
     }
     Ok(fetch_current_account_snapshots(state.inner()).await)
@@ -307,6 +320,18 @@ async fn refresh_snapshots(state: State<'_, AppState>) -> Result<Vec<ProviderSna
 
 #[tauri::command]
 fn get_cached_snapshots(state: State<'_, AppState>) -> Vec<ProviderSnapshot> {
+    if let Some(values) = cached_snapshots(state.inner(), None, true) {
+        return values;
+    }
+    if let Some(account_id) = current_account_id() {
+        if let Ok(cache) = state.startup_snapshot_cache.lock() {
+            if let Some((cached_account_id, values)) = cache.as_ref() {
+                if cached_account_id == &account_id && !values.is_empty() {
+                    return values.clone();
+                }
+            }
+        }
+    }
     load_persisted_snapshots(&state.snapshot_cache_path)
 }
 
@@ -469,6 +494,15 @@ async fn get_token_usage(state: State<'_, AppState>) -> Result<TokenUsageSummary
 }
 
 #[tauri::command]
+fn get_conversation_token_usage(state: State<'_, AppState>) -> models::ConversationTokenUsage {
+    state
+        .latest_conversation_usage
+        .lock()
+        .map(|usage| usage.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
 fn get_preferences(state: State<'_, AppState>) -> Result<WidgetPreferences, String> {
     state
         .preferences
@@ -556,7 +590,7 @@ async fn get_account_weekly_quotas(
     let mut quotas = Vec::with_capacity(profile_ids.len());
     for profile_id in profile_ids {
         if vault_view.active_profile_id.as_deref() == Some(profile_id.as_str()) {
-            let snapshot = cached_snapshots(state.inner(), None)
+            let snapshot = cached_snapshots(state.inner(), None, false)
                 .and_then(|values| values.first().cloned());
             quotas.push(match snapshot {
                 Some(snapshot) => weekly_quota_from_snapshot(profile_id, snapshot),
@@ -711,9 +745,7 @@ async fn switch_account_internal(
         .switch_to(profile_id)?;
     observe_login(&state.observed_login, login_revision());
     state.account_generation.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut cache) = state.snapshot_cache.lock() {
-        *cache = None;
-    }
+    clear_codex_caches(state);
     clear_persisted_snapshots(state);
     let _ = publish_account_vault(app, state);
     let _ = app.emit_to("widget", "account-switch-completed", outcome.clone());
@@ -894,9 +926,7 @@ fn poll_account_login(
                 }
                 if view.active_profile_id.as_deref() == Some(profile_id) {
                     observe_login(&state.observed_login, login_revision());
-                    if let Ok(mut cache) = state.snapshot_cache.lock() {
-                        *cache = None;
-                    }
+                    clear_codex_caches(state.inner());
                     let _ = app.emit_to("widget", "refresh-requested", "account-relogin");
                 }
             }
@@ -1040,7 +1070,7 @@ fn account_window_theme_from_state(state: &AppState) -> AccountWindowTheme {
         .lock()
         .map(|preferences| preferences.palette_colors.clone())
         .unwrap_or_else(|_| WidgetPreferences::default().palette_colors);
-    let percent = cached_snapshots(state, None)
+    let percent = cached_snapshots(state, None, false)
         .and_then(|snapshots| {
             snapshots
                 .into_iter()
@@ -1498,24 +1528,35 @@ pub fn run() {
             let data_dir = app.path().app_config_dir()?;
             let preferences_path = data_dir.join("preferences.json");
             let snapshot_cache_path = data_dir.join("snapshot-cache.json");
+            let token_usage_cache_path = data_dir.join("token-usage-cache.json");
             let antigravity_cache_path = data_dir.join("antigravity-snapshot-cache.json");
+            let initial_codex_cache = current_account_id().and_then(|account_id| {
+                let values = load_persisted_snapshots_for_account(&snapshot_cache_path, &account_id);
+                (!values.is_empty()).then_some((account_id, values))
+            });
             let initial_antigravity_cache = load_persisted_antigravity_snapshot(&antigravity_cache_path)
                 .map(|snapshot| (Instant::now(), snapshot));
             let accounts_root = data_dir.join("accounts");
             let account_login_root = accounts_root.join("login-tasks");
             let preferences = load_preferences(&preferences_path);
             let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(12))
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("QuotaFloat/0.1")
                 .build()
                 .expect("static HTTP client configuration must be valid");
-            let token_usage_cache = Arc::new(Mutex::new(token_usage::TokenUsageCache::default()));
+            let token_usage_cache = Arc::new(Mutex::new(token_usage::TokenUsageCache::load(
+                token_usage_cache_path,
+            )));
+            let latest_conversation_usage = Arc::new(Mutex::new(models::ConversationTokenUsage::default()));
             app.manage(AppState {
                 client,
                 preferences: Mutex::new(preferences.clone()),
                 preferences_path,
                 fetch_lock: tokio::sync::Mutex::new(()),
+                startup_snapshot_cache: Mutex::new(initial_codex_cache),
+                startup_prewarm_consumed: AtomicBool::new(false),
                 snapshot_cache: Mutex::new(None),
                 snapshot_cache_path,
                 antigravity_fetch_lock: tokio::sync::Mutex::new(()),
@@ -1526,11 +1567,25 @@ pub fn run() {
                 account_generation: AtomicU64::new(0),
                 observed_login: Mutex::new(login_revision()),
                 token_usage_cache: Arc::clone(&token_usage_cache),
+                latest_conversation_usage: Arc::clone(&latest_conversation_usage),
                 palette_generation: AtomicU64::new(0),
                 account_vault: Mutex::new(account_vault::AccountVault::load(accounts_root)),
                 account_switch_lock: tokio::sync::Mutex::new(()),
                 account_login_task: Mutex::new(None),
                 account_login_root,
+            });
+            let codex_prewarm_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = codex_prewarm_app.state::<AppState>();
+                let _guard = state.fetch_lock.lock().await;
+                let values = fetch_current_account_snapshots(state.inner()).await;
+                if values.iter().any(|item| item.status == "ok") {
+                    let _ = codex_prewarm_app.emit_to("widget", "snapshots-updated", values);
+                }
+            });
+            let token_prewarm_cache = Arc::clone(&token_usage_cache);
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = token_usage::scan(&token_prewarm_cache);
             });
             // Desktop may refresh credentials or switch accounts outside this process.
             let prewarm_app = app.handle().clone();
@@ -1547,7 +1602,7 @@ pub fn run() {
                         let Ok(_guard) = state.account_switch_lock.try_lock() else { continue };
                         if !observe_login(&state.observed_login, login_revision()) { continue; }
                         state.account_generation.fetch_add(1, Ordering::SeqCst);
-                        if let Ok(mut cache) = state.snapshot_cache.lock() { *cache = None; }
+                        clear_codex_caches(state.inner());
                         let _ = publish_account_vault(&handle, state.inner());
                         let _ = handle.emit_to("widget", "refresh-requested", "account-relogin");
                     }
@@ -1563,7 +1618,11 @@ pub fn run() {
                     });
                 }
             });
-            codex_overlay::start(app.handle().clone(), token_usage_cache);
+            codex_overlay::start(
+                app.handle().clone(),
+                token_usage_cache,
+                latest_conversation_usage,
+            );
             if setup_tray(app).is_err() {
                 eprintln!("tray setup failed; enabling taskbar fallback");
                 if let Some(window) = app.get_webview_window("widget") {
@@ -1585,6 +1644,7 @@ pub fn run() {
             get_antigravity_snapshot,
             get_cached_antigravity_snapshot,
             get_token_usage,
+            get_conversation_token_usage,
             get_preferences,
             set_preferences,
             set_widget_locked,
@@ -1850,6 +1910,34 @@ mod account_quota_tests {
         fs::remove_file(&path).unwrap();
         let from_bak_only = load_persisted_antigravity_snapshot(&path).unwrap();
         assert_eq!(from_bak_only.status, "stale");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loads_codex_cache_with_backup_fallback_and_account_binding() {
+        let root = std::env::temp_dir().join(format!("codex-cache-bak-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("snapshot-cache.json");
+        let backup = path.with_extension("json.bak");
+        let cache = PersistedSnapshotCache {
+            schema_version: SNAPSHOT_CACHE_SCHEMA_VERSION,
+            account_id: "account-a".into(),
+            snapshots: vec![successful_snapshot()],
+        };
+        let serialized = serde_json::to_vec(&cache).unwrap();
+
+        fs::write(&path, b"{corrupted").unwrap();
+        fs::write(&backup, &serialized).unwrap();
+        let recovered = load_persisted_snapshots_for_account(&path, "account-a");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].status, "stale");
+        assert_eq!(recovered[0].message.as_deref(), Some("Updating latest quota."));
+        assert!(load_persisted_snapshots_for_account(&path, "account-b").is_empty());
+
+        fs::remove_file(&path).unwrap();
+        let from_bak_only = load_persisted_snapshots_for_account(&path, "account-a");
+        assert_eq!(from_bak_only.len(), 1);
 
         fs::remove_dir_all(root).unwrap();
     }

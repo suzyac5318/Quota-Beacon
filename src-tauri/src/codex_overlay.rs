@@ -324,7 +324,11 @@ mod windows_impl {
         }
     }
 
-    pub fn start(app: AppHandle, cache: Arc<Mutex<token_usage::TokenUsageCache>>) {
+    pub fn start(
+        app: AppHandle,
+        cache: Arc<Mutex<token_usage::TokenUsageCache>>,
+        latest_usage: Arc<Mutex<crate::models::ConversationTokenUsage>>,
+    ) {
         thread::spawn(move || {
             let mut log_tail = LogTail::default();
             let mut log_pid = 0;
@@ -411,6 +415,9 @@ mod windows_impl {
                         || last_full_session_discovery
                             .is_none_or(|last| last.elapsed() >= FULL_SESSION_DISCOVERY_INTERVAL);
                     let payload = token_usage::scan_conversation(&cache, conversation_id, discover);
+                    if let Ok(mut latest) = latest_usage.lock() {
+                        *latest = payload.clone();
+                    }
                     let _ = app.emit_to("widget", "conversation-token-usage", payload);
                     last_conversation_refresh = Some(Instant::now());
                     if discover && conversation_id.is_some() {
@@ -437,5 +444,6 @@ pub use windows_impl::start;
 pub fn start(
     _app: tauri::AppHandle,
     _cache: std::sync::Arc<std::sync::Mutex<crate::token_usage::TokenUsageCache>>,
+    _latest_usage: std::sync::Arc<std::sync::Mutex<crate::models::ConversationTokenUsage>>,
 ) {
 }

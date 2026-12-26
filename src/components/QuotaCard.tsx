@@ -124,7 +124,8 @@ export const QuotaCard = memo(function QuotaCard({
   const dualQuota = primaryQuota?.kind === "short" && snapshot.weeklyWindow !== null;
   const weekly = snapshot.weeklyWindow ? clampPercent(snapshot.weeklyWindow.remainingPercent) : null;
   const staleAge = Date.now() - new Date(snapshot.updatedAt).getTime();
-  const staleExpired = !isAntigravity && snapshot.status === "stale" && staleAge > 30 * 60_000;
+  const startupCacheWarming = snapshot.status === "stale" && snapshot.message === "Updating latest quota.";
+  const staleExpired = !isAntigravity && !startupCacheWarming && snapshot.status === "stale" && staleAge > 30 * 60_000;
   const available = snapshot.status === "ok" || (snapshot.status === "stale" && !staleExpired);
   const indicatorState = isConsuming ? "active" : snapshot.status === "ok" ? "ok" : snapshot.status === "stale" ? "stale" : "error";
   const indicatorLabel = isConsuming

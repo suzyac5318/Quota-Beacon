@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProviderSwitcher } from "./components/ProviderSwitcher";
 import { QuotaCard } from "./components/QuotaCard";
 import { closeAccountSwitcher, getAccountVault, listenAccountEvents, openAccountSwitcher, updateAccountSwitcherTheme, type AccountVault, type AccountWindowTheme } from "./lib/accounts";
-import { closePalettePreview, fetchAntigravitySnapshot, fetchCachedAntigravitySnapshot, fetchCachedSnapshots, fetchSnapshots, fetchTokenUsage, getPreferences, listenDesktopEvents, listenPalettePreview, openPalettePreview, setAlwaysOnTop, setWidgetClip, setWidgetExpanded, startDragging, syncWidgetCssScale, updatePreferences } from "./lib/bridge";
+import { closePalettePreview, fetchAntigravitySnapshot, fetchCachedAntigravitySnapshot, fetchCachedSnapshots, fetchConversationTokenUsage, fetchSnapshots, fetchTokenUsage, getPreferences, listenDesktopEvents, listenPalettePreview, openPalettePreview, setAlwaysOnTop, setWidgetClip, setWidgetExpanded, startDragging, syncWidgetCssScale, updatePreferences } from "./lib/bridge";
 import { clampPercent, getPrimaryQuota } from "./lib/format";
 import { copy, nextLanguage, normalizeLanguage } from "./lib/i18n";
 import { DEFAULT_PALETTE_COLORS, normalizePaletteColors } from "./lib/quotaTheme";
@@ -111,6 +111,30 @@ export default function App() {
     }, withHoverDelay ? COLLAPSE_DELAY_MS : 0);
   }, []);
 
+  const applyCodexSnapshots = useCallback((values: ProviderSnapshot[]) => {
+    const hasFailure = values.some((item) => item.status !== "ok");
+    const schedule = nextRefreshSchedule(failures.current, hasFailure, !hasSuccessfulRefresh.current);
+    failures.current = schedule.failures;
+    nextAutoRefreshAt.current = Date.now() + schedule.delayMs;
+    if (!hasFailure) hasSuccessfulRefresh.current = true;
+    for (const item of values) {
+      const nextPrimary = getPrimaryQuota(item)?.window.remainingPercent;
+      const previous = previousPrimary.current.get(item.provider);
+      if (nextPrimary !== undefined && previous !== undefined && nextPrimary < previous) {
+        setConsumingProviders((current) => new Set(current).add(item.provider));
+        const oldTimer = consumptionTimers.current.get(item.provider);
+        if (oldTimer !== undefined) window.clearTimeout(oldTimer);
+        const timer = window.setTimeout(() => {
+          setConsumingProviders((current) => { const next = new Set(current); next.delete(item.provider); return next; });
+          consumptionTimers.current.delete(item.provider);
+        }, 5 * 60_000);
+        consumptionTimers.current.set(item.provider, timer);
+      }
+      if (nextPrimary !== undefined) previousPrimary.current.set(item.provider, nextPrimary);
+    }
+    setSnapshots((current) => mergeSnapshots(current, values));
+  }, []);
+
   const refresh = useCallback((mode: RefreshMode = "auto"): Promise<void> => {
     if (refreshInFlight.current) return refreshInFlight.current;
     if (mode === "auto" && Date.now() < nextAutoRefreshAt.current) return Promise.resolve();
@@ -120,27 +144,7 @@ export default function App() {
       try {
         const values = await fetchSnapshots(mode !== "after-switch");
         if (revision !== accountRevision.current) return;
-        const hasFailure = values.some((item) => item.status !== "ok");
-        const schedule = nextRefreshSchedule(failures.current, hasFailure, !hasSuccessfulRefresh.current);
-        failures.current = schedule.failures;
-        nextAutoRefreshAt.current = Date.now() + schedule.delayMs;
-        if (!hasFailure) hasSuccessfulRefresh.current = true;
-        for (const item of values) {
-          const nextPrimary = getPrimaryQuota(item)?.window.remainingPercent;
-          const previous = previousPrimary.current.get(item.provider);
-          if (nextPrimary !== undefined && previous !== undefined && nextPrimary < previous) {
-            setConsumingProviders((current) => new Set(current).add(item.provider));
-            const oldTimer = consumptionTimers.current.get(item.provider);
-            if (oldTimer !== undefined) window.clearTimeout(oldTimer);
-            const timer = window.setTimeout(() => {
-              setConsumingProviders((current) => { const next = new Set(current); next.delete(item.provider); return next; });
-              consumptionTimers.current.delete(item.provider);
-            }, 5 * 60_000);
-            consumptionTimers.current.set(item.provider, timer);
-          }
-          if (nextPrimary !== undefined) previousPrimary.current.set(item.provider, nextPrimary);
-        }
-        setSnapshots((current) => mergeSnapshots(current, values));
+        applyCodexSnapshots(values);
       } catch {
         if (revision !== accountRevision.current) return;
         const schedule = nextRefreshSchedule(failures.current, true, !hasSuccessfulRefresh.current);
@@ -156,7 +160,7 @@ export default function App() {
       if (refreshInFlight.current === request) refreshInFlight.current = null;
     });
     return request;
-  }, []);
+  }, [applyCodexSnapshots]);
 
   const applyAntigravitySnapshot = useCallback((value: ProviderSnapshot) => {
     const isFailure = value.status !== "ok";
@@ -308,6 +312,11 @@ export default function App() {
         setAntigravitySnapshot((current) => current ? mergeSnapshots([value], [current])[0] : value);
       }
     });
+    void fetchConversationTokenUsage().then((value) => {
+      if (!cancelled && (value.conversationId !== null || value.totalTokens !== null)) {
+        setConversationTokenUsage(value);
+      }
+    }).catch(() => undefined);
     void refresh("manual");
     void refreshAntigravity("auto");
     void getAccountVault().then(setAccountVault).catch(() => undefined);
@@ -414,11 +423,16 @@ export default function App() {
       },
       onConversationTokenUsage: setConversationTokenUsage,
       onAntigravitySnapshot: applyAntigravitySnapshot,
+      onSnapshotsUpdated: (values) => {
+        if (accountRevision.current === 0 && values.length > 0) {
+          applyCodexSnapshots(values);
+        }
+      },
     }).then((value) => {
       if (cancelled) value(); else cleanup = value;
     }).catch((error) => reportOperationError("Desktop event listener failed to start.", error));
     return () => { cancelled = true; cleanup(); };
-  }, [applyAntigravitySnapshot, refresh, refreshAfterAccountSwitch, refreshAntigravity, scheduleCollapse]);
+  }, [applyAntigravitySnapshot, applyCodexSnapshots, refresh, refreshAfterAccountSwitch, refreshAntigravity, scheduleCollapse]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
