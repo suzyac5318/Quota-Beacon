@@ -23,7 +23,7 @@ function CodexIcon() {
 const ANTIGRAVITY_PATH =
   "M12 2.9 C9.45 2.9 7.85 5.15 6.85 9.2 C5.9 13.05 4.85 16.75 2.85 19.35 C2.15 20.25 2.8 21.35 3.9 21.15 C5.85 20.8 7.55 18.8 8.9 16.35 C9.95 14.45 10.85 13.45 12 13.45 C13.15 13.45 14.05 14.45 15.1 16.35 C16.45 18.8 18.15 20.8 20.1 21.15 C21.2 21.35 21.85 20.25 21.15 19.35 C19.15 16.75 18.1 13.05 17.15 9.2 C16.15 5.15 14.55 2.9 12 2.9 Z";
 
-function AntigravityIcon() {
+export function AntigravityIcon({ className }: { className?: string } = {}) {
   const uid = useId();
   const clipId = `${uid}-agy-clip`;
   const greenId = `${uid}-agy-green`;
@@ -31,7 +31,7 @@ function AntigravityIcon() {
   const redId = `${uid}-agy-red`;
   return (
     <svg
-      className="provider-switcher__icon--antigravity"
+      className={className}
       viewBox="0 0 24 24"
       aria-hidden="true"
       focusable="false"
@@ -90,7 +90,7 @@ export function ProviderSwitcher({ activeProvider, onSelect, language }: Props) 
         aria-pressed={activeProvider === "antigravity"}
         title="Antigravity"
       >
-        <AntigravityIcon />
+        <AntigravityIcon className="provider-switcher__icon--antigravity" />
       </button>
     </div>
   );

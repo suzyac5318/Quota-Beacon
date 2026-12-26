@@ -254,4 +254,91 @@ describe("QuotaCard content layers", () => {
     expect(view.getByText("Gemini weekly")).not.toBeNull();
     expect(view.getByText("Claude weekly")).not.toBeNull();
   });
+
+  it("renders the matching provider icon inside the bottom-right preview button", () => {
+    const onPalettePreview = vi.fn();
+    const onDrag = vi.fn();
+    const codexView = render(
+      <QuotaCard
+        snapshot={snapshot}
+        preferences={preferences}
+        providerCount={2}
+        activeProvider="codex"
+        onSelectProvider={vi.fn()}
+        onPalettePreview={onPalettePreview}
+        {...callbacks}
+        onDrag={onDrag}
+      />,
+    );
+
+    const codexMark = codexView.getByRole("button", { name: "打开色彩预览" });
+    expect(codexMark.classList.contains("provider-mark--antigravity")).toBe(false);
+    expect(codexMark.querySelector("img")).not.toBeNull();
+    expect(codexMark.querySelector("svg")).toBeNull();
+    codexView.unmount();
+
+    const agySnapshot: ProviderSnapshot = {
+      provider: "antigravity",
+      displayName: "ANTIGRAVITY",
+      plan: "AI",
+      shortWindow: { remainingPercent: 75, resetsAt: null, windowSeconds: 18_000 },
+      weeklyWindow: { remainingPercent: 87, resetsAt: null, windowSeconds: 604_800 },
+      resetCredits: null,
+      modelPools: [
+        {
+          id: "gemini-models",
+          name: "Gemini Models",
+          shortWindow: { remainingPercent: 75, resetsAt: "2026-12-25T09:05:17Z", windowSeconds: 18_000 },
+          weeklyWindow: { remainingPercent: 87, resetsAt: "2026-12-27T01:23:00Z", windowSeconds: 604_800 },
+        },
+      ],
+      updatedAt: "2026-12-25T05:00:00Z",
+      status: "ok",
+      message: null,
+    };
+
+    const agyView = render(
+      <QuotaCard
+        snapshot={agySnapshot}
+        preferences={preferences}
+        providerCount={2}
+        activeProvider="antigravity"
+        onSelectProvider={vi.fn()}
+        onPalettePreview={onPalettePreview}
+        palettePreviewActive={false}
+        {...callbacks}
+        onDrag={onDrag}
+      />,
+    );
+
+    const agyMark = agyView.getByRole("button", { name: "打开色彩预览" });
+    const agySvg = agyMark.querySelector("svg");
+    expect(agyMark.classList.contains("provider-mark--antigravity")).toBe(true);
+    expect(agyMark.getAttribute("aria-pressed")).toBe("false");
+    expect(agyMark.querySelector("img")).toBeNull();
+    expect(agySvg?.getAttribute("viewBox")).toBe("0 0 24 24");
+    expect(agySvg?.classList.contains("provider-switcher__icon--antigravity")).toBe(false);
+
+    fireEvent.mouseDown(agyMark, { button: 0 });
+    fireEvent.click(agyMark);
+    expect(onPalettePreview).toHaveBeenCalledTimes(1);
+    expect(onDrag).not.toHaveBeenCalled();
+
+    agyView.rerender(
+      <QuotaCard
+        snapshot={agySnapshot}
+        preferences={preferences}
+        providerCount={2}
+        activeProvider="antigravity"
+        onSelectProvider={vi.fn()}
+        onPalettePreview={onPalettePreview}
+        palettePreviewActive
+        {...callbacks}
+        onDrag={onDrag}
+      />,
+    );
+    const activeMark = agyView.getByRole("button", { name: "退出色彩预览" });
+    expect(activeMark.getAttribute("aria-pressed")).toBe("true");
+    expect(activeMark.classList.contains("provider-mark--antigravity")).toBe(true);
+  });
 });

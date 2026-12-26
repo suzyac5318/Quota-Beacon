@@ -297,7 +297,7 @@ export const QuotaCard = memo(function QuotaCard({
                     {showCreditTip ? <div className="reset-credit-tip" role="status" onMouseDown={(event) => event.stopPropagation()}>{creditExpirations.length > 0 ? creditExpirations.map((item) => <p key={item}>{item}</p>) : <p>{t.noCreditExpiration}</p>}</div> : null}
                   </div>
                 )}
-                <ProviderMark active={palettePreviewActive} onClick={onPalettePreview} />
+                <ProviderMark provider={snapshot.provider} active={palettePreviewActive} onClick={onPalettePreview} />
               </footer>
             </>
           ) : (
