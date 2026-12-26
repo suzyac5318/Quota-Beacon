@@ -8,8 +8,6 @@ Quota Beacon Windows（聚合版）是一款独立维护、local-first 的 Tauri
 
 > 当前 Windows 版本：`1.11.5`
 
-![Quota Beacon 产品主视觉](docs/images/quota-beacon-overview.jpg)
-
 ![Quota Beacon 额度配色系统](docs/images/quota-beacon-color-system.jpg)
 
 ![Quota Beacon 双视图与架构示意](docs/images/quota-beacon-architecture.jpg)
