@@ -2,6 +2,12 @@
 
 本文件记录本仓库可核实的版本与开发里程碑。未创建 Git 提交或标签的工作统一标记为“未发布”，不追溯虚构版本号。
 
+## 1.11.7 — 2026-12-26
+
+- 移除展开卡片右下角色彩预览按钮的圆形底托（去掉反重力图标的白色圆底与 Codex 图标的深色圆底），改为直接透明镂空显示，保留 `38×38` 点击热区、柔和边缘投影及悬停/激活/按下动效。
+- 修复 Codex 当前窗口使用量显示为“暂无”的问题：实时日志扫描同时兼容新目录 `%LOCALAPPDATA%\Codex\Logs` 与旧 MSIX `Packages\OpenAI.Codex_*\LocalCache\Local\Codex\Logs` 并按当前 PID 选取最新日志。
+- 修复 Codex 本机累计 Token 漏算已压缩历史会话（`.jsonl.zst`）的问题：通过 Windows 自带 `winsqlite3.dll` 只读加载 `~/.codex/state_*.sqlite` 中的 `threads.tokens_used`（跟踪主库与 `-wal` 指纹），与实时 `.jsonl` 按 `session_id` 取最大值去重合并，零新增依赖。
+
 ## 1.11.6 — 2026-12-26
 
 - 将反重力（Antigravity）展开卡片右下角的色彩预览按钮图标从 Codex 图标替换为反重力流线拱形四色矢量图标，并配浅色高对比圆形底托与悬停/激活/按下光晕动效（保留 `prefers-reduced-motion` 支持与原有 Codex 视图图标）。

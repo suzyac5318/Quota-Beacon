@@ -82,20 +82,41 @@ mod windows_impl {
         windows
     }
 
-    fn logs_root() -> Option<PathBuf> {
-        let packages = dirs::data_local_dir()?.join("Packages");
-        fs::read_dir(packages).ok()?.flatten().find_map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("OpenAI.Codex_") {
-                return None;
+    fn logs_roots() -> Vec<PathBuf> {
+        let Some(local_dir) = dirs::data_local_dir() else {
+            return Vec::new();
+        };
+        let mut roots = Vec::new();
+        for candidate in [
+            local_dir.join("Codex/Logs"),
+            local_dir.join("OpenAI/Codex/Logs"),
+        ] {
+            if candidate.is_dir() {
+                roots.push(candidate);
             }
-            let path = entry.path().join("LocalCache/Local/Codex/Logs");
-            path.is_dir().then_some(path)
-        })
+        }
+        let packages = local_dir.join("Packages");
+        if let Ok(entries) = fs::read_dir(packages) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with("OpenAI.Codex_") {
+                    continue;
+                }
+                let path = entry.path().join("LocalCache/Local/Codex/Logs");
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+        roots
     }
 
-    fn newest_log(directory: &Path, pid: u32) -> Option<PathBuf> {
-        fn visit(directory: &Path, marker: &str, newest: &mut Option<(std::time::SystemTime, PathBuf)>) {
+    fn newest_log_in_roots(roots: &[PathBuf], pid: u32) -> Option<PathBuf> {
+        fn visit(
+            directory: &Path,
+            marker: &str,
+            newest: &mut Option<(std::time::SystemTime, PathBuf)>,
+        ) {
             let Ok(entries) = fs::read_dir(directory) else {
                 return;
             };
@@ -108,15 +129,21 @@ mod windows_impl {
                 {
                     let modified = entry.metadata().and_then(|value| value.modified()).ok();
                     if let Some(modified) = modified {
-                        if newest.as_ref().is_none_or(|current| modified > current.0) {
+                        let is_newer = newest.as_ref().is_none_or(|current| {
+                            modified > current.0 || (modified == current.0 && path > current.1)
+                        });
+                        if is_newer {
                             *newest = Some((modified, path));
                         }
                     }
                 }
             }
         }
+        let marker = format!("-{pid}-t0-");
         let mut newest = None;
-        visit(directory, &format!("-{pid}-t0-"), &mut newest);
+        for root in roots {
+            visit(root, &marker, &mut newest);
+        }
         newest.map(|(_, path)| path)
     }
 
@@ -164,9 +191,7 @@ mod windows_impl {
                     .is_none_or(|last| last.elapsed() >= LOG_DISCOVERY_INTERVAL);
             let path = if should_discover {
                 self.last_discovery = Some(Instant::now());
-                logs_root()
-                    .and_then(|root| newest_log(&root, pid))
-                    .or_else(|| self.path.clone())
+                newest_log_in_roots(&logs_roots(), pid).or_else(|| self.path.clone())
             } else {
                 self.path.clone()
             };
@@ -269,6 +294,33 @@ mod windows_impl {
             fs::write(&path, event("new")).unwrap();
             assert_eq!(tail.read_events_from_path(path.clone())[0].conversation_id, "new");
             fs::remove_file(path).unwrap();
+        }
+
+        #[test]
+        fn finds_newest_matching_log_across_legacy_and_new_roots() {
+            let base = std::env::temp_dir().join(format!("quota-log-roots-{}", uuid::Uuid::new_v4()));
+            let legacy_root = base.join("packages/Logs/2026/12/25");
+            let new_root = base.join("local/Logs/2026/12/26");
+            fs::create_dir_all(&legacy_root).unwrap();
+            fs::create_dir_all(&new_root).unwrap();
+
+            let other_pid_log = legacy_root.join("codex-desktop-old-99999-t0-i1-000000-0.log");
+            let target_new_log = new_root.join("codex-desktop-new-45316-t0-i1-040332-0.log");
+            fs::write(&other_pid_log, "old").unwrap();
+            fs::write(&target_new_log, "new").unwrap();
+
+            let roots = vec![legacy_root.clone(), new_root.clone()];
+            assert_eq!(newest_log_in_roots(&roots, 45316), Some(target_new_log.clone()));
+
+            // When both roots contain matching PID logs, pick the newer modified time.
+            let target_legacy_log = legacy_root.join("codex-desktop-old-45316-t0-i1-010000-0.log");
+            fs::write(&target_legacy_log, "legacy-match").unwrap();
+            thread::sleep(Duration::from_millis(25));
+            let target_newer_log = new_root.join("codex-desktop-new-45316-t0-i1-040332-1.log");
+            fs::write(&target_newer_log, "newer-match").unwrap();
+            assert_eq!(newest_log_in_roots(&roots, 45316), Some(target_newer_log));
+
+            fs::remove_dir_all(base).unwrap();
         }
     }
 

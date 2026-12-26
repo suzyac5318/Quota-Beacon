@@ -35,10 +35,275 @@ struct CachedSessionFile {
     usage: SessionUsage,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DbFingerprint {
+    main: FileFingerprint,
+    wal: Option<FileFingerprint>,
+}
+
 #[derive(Default)]
 pub struct TokenUsageCache {
     files: HashMap<PathBuf, CachedSessionFile>,
+    state_dbs: HashMap<PathBuf, DbFingerprint>,
     sessions: HashMap<String, SessionUsage>,
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileFingerprint {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn db_fingerprint(path: &Path) -> Option<DbFingerprint> {
+    let main = file_fingerprint(path)?;
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = file_fingerprint(Path::new(&wal_os));
+    Some(DbFingerprint { main, wal })
+}
+
+fn state_sqlite_version(file_name: &str) -> Option<u64> {
+    let stem = file_name.strip_prefix("state_")?.strip_suffix(".sqlite")?;
+    if stem.is_empty() || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse::<u64>().ok()
+}
+
+fn state_sqlite_paths(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let version = state_sqlite_version(&name)?;
+            Some((version, path))
+        })
+        .collect();
+    matches.sort_by_key(|(version, path)| (*version, path.clone()));
+    matches.into_iter().map(|(_, path)| path).collect()
+}
+
+#[cfg(windows)]
+mod state_db {
+    use std::{
+        ffi::{c_char, c_int, c_void, CString},
+        path::Path,
+        ptr, slice,
+        sync::OnceLock,
+    };
+
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_ROW: c_int = 100;
+    const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+    const BUSY_TIMEOUT_MS: c_int = 1000;
+
+    type OpenV2Fn =
+        unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+    type CloseFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type BusyTimeoutFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+    type PrepareV2Fn = unsafe extern "system" fn(
+        *mut c_void,
+        *const c_char,
+        c_int,
+        *mut *mut c_void,
+        *mut *const c_char,
+    ) -> c_int;
+    type StepFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+    type ColumnTextFn = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
+    type ColumnBytesFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+    type ColumnInt64Fn = unsafe extern "system" fn(*mut c_void, c_int) -> i64;
+    type FinalizeFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+    #[cfg(test)]
+    type ExecFn = unsafe extern "system" fn(
+        *mut c_void,
+        *const c_char,
+        Option<unsafe extern "system" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
+        *mut c_void,
+        *mut *mut c_char,
+    ) -> c_int;
+
+    pub(crate) struct WinSqlite3 {
+        open_v2: OpenV2Fn,
+        close: CloseFn,
+        busy_timeout: BusyTimeoutFn,
+        prepare_v2: PrepareV2Fn,
+        step: StepFn,
+        column_text: ColumnTextFn,
+        column_bytes: ColumnBytesFn,
+        column_int64: ColumnInt64Fn,
+        finalize: FinalizeFn,
+        #[cfg(test)]
+        exec: Option<ExecFn>,
+    }
+
+    unsafe impl Send for WinSqlite3 {}
+    unsafe impl Sync for WinSqlite3 {}
+
+    unsafe fn load_symbol<T: Copy>(
+        module: *mut c_void,
+        name: &[u8],
+    ) -> Option<T> {
+        let proc = GetProcAddress(module, name.as_ptr())?;
+        Some(std::mem::transmute_copy(&proc))
+    }
+
+    pub(crate) fn load() -> Option<&'static WinSqlite3> {
+        static SQLITE: OnceLock<Option<WinSqlite3>> = OnceLock::new();
+        SQLITE
+            .get_or_init(|| unsafe {
+                let wide_name: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
+                let module = LoadLibraryW(wide_name.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                Some(WinSqlite3 {
+                    open_v2: load_symbol(module, b"sqlite3_open_v2\0")?,
+                    close: load_symbol(module, b"sqlite3_close\0")?,
+                    busy_timeout: load_symbol(module, b"sqlite3_busy_timeout\0")?,
+                    prepare_v2: load_symbol(module, b"sqlite3_prepare_v2\0")?,
+                    step: load_symbol(module, b"sqlite3_step\0")?,
+                    column_text: load_symbol(module, b"sqlite3_column_text\0")?,
+                    column_bytes: load_symbol(module, b"sqlite3_column_bytes\0")?,
+                    column_int64: load_symbol(module, b"sqlite3_column_int64\0")?,
+                    finalize: load_symbol(module, b"sqlite3_finalize\0")?,
+                    #[cfg(test)]
+                    exec: load_symbol(module, b"sqlite3_exec\0"),
+                })
+            })
+            .as_ref()
+    }
+
+    struct DbGuard<'a> {
+        api: &'a WinSqlite3,
+        handle: *mut c_void,
+    }
+
+    impl Drop for DbGuard<'_> {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    (self.api.close)(self.handle);
+                }
+            }
+        }
+    }
+
+    struct StmtGuard<'a> {
+        api: &'a WinSqlite3,
+        handle: *mut c_void,
+    }
+
+    impl Drop for StmtGuard<'_> {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    (self.api.finalize)(self.handle);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn read_thread_tokens(path: &Path) -> Option<Vec<(String, u64)>> {
+        let api = load()?;
+        let path_c = CString::new(path.to_str()?).ok()?;
+        let mut raw_db: *mut c_void = ptr::null_mut();
+        let open_rc = unsafe {
+            (api.open_v2)(path_c.as_ptr(), &mut raw_db, SQLITE_OPEN_READONLY, ptr::null())
+        };
+        let db = DbGuard { api, handle: raw_db };
+        if open_rc != SQLITE_OK || db.handle.is_null() {
+            return None;
+        }
+        unsafe {
+            (api.busy_timeout)(db.handle, BUSY_TIMEOUT_MS);
+        }
+        let sql = c"SELECT id, tokens_used FROM threads WHERE tokens_used > 0";
+        let mut raw_stmt: *mut c_void = ptr::null_mut();
+        let prep_rc = unsafe {
+            (api.prepare_v2)(
+                db.handle,
+                sql.as_ptr(),
+                -1,
+                &mut raw_stmt,
+                ptr::null_mut(),
+            )
+        };
+        let stmt = StmtGuard { api, handle: raw_stmt };
+        if prep_rc != SQLITE_OK || stmt.handle.is_null() {
+            return None;
+        }
+
+        let mut rows = Vec::new();
+        loop {
+            let step_rc = unsafe { (api.step)(stmt.handle) };
+            if step_rc != SQLITE_ROW {
+                break;
+            }
+            let text_ptr = unsafe { (api.column_text)(stmt.handle, 0) };
+            let text_len = unsafe { (api.column_bytes)(stmt.handle, 0) };
+            let tokens = unsafe { (api.column_int64)(stmt.handle, 1) };
+            if text_ptr.is_null() || text_len <= 0 || tokens <= 0 {
+                continue;
+            }
+            let bytes = unsafe { slice::from_raw_parts(text_ptr, text_len as usize) };
+            if let Ok(id) = std::str::from_utf8(bytes) {
+                if !id.is_empty() {
+                    rows.push((id.to_owned(), tokens as u64));
+                }
+            }
+        }
+        Some(rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_sql_for_test(path: &Path, sql: &str) -> Result<(), String> {
+        const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
+        const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+        let api = load().ok_or_else(|| "winsqlite3.dll unavailable".to_string())?;
+        let exec = api.exec.ok_or_else(|| "sqlite3_exec unavailable".to_string())?;
+        let path_c = CString::new(path.to_str().ok_or("non-utf8 path")?).map_err(|e| e.to_string())?;
+        let sql_c = CString::new(sql).map_err(|e| e.to_string())?;
+        let mut raw_db: *mut c_void = ptr::null_mut();
+        let open_rc = unsafe {
+            (api.open_v2)(
+                path_c.as_ptr(),
+                &mut raw_db,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                ptr::null(),
+            )
+        };
+        let db = DbGuard { api, handle: raw_db };
+        if open_rc != SQLITE_OK || db.handle.is_null() {
+            return Err(format!("open_v2 failed with code {open_rc}"));
+        }
+        let exec_rc = unsafe {
+            exec(db.handle, sql_c.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+        };
+        if exec_rc != SQLITE_OK {
+            return Err(format!("sqlite3_exec failed with code {exec_rc}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod state_db {
+    use std::path::Path;
+
+    pub(crate) fn read_thread_tokens(_path: &Path) -> Option<Vec<(String, u64)>> {
+        None
+    }
 }
 
 fn usage_roots(home: &Path) -> [PathBuf; 3] {
@@ -179,11 +444,7 @@ fn refresh_cached_file(
     path: &Path,
     previous: Option<&CachedSessionFile>,
 ) -> Option<CachedSessionFile> {
-    let metadata = fs::metadata(path).ok()?;
-    let fingerprint = FileFingerprint {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-    };
+    let fingerprint = file_fingerprint(path)?;
     if previous.is_some_and(|cached| cached.fingerprint == fingerprint) {
         return previous.cloned();
     }
@@ -228,7 +489,10 @@ fn retain_greatest_session_usage(
     sessions
         .entry(usage.session_id.clone())
         .and_modify(|current| {
-            if usage.total_tokens > current.total_tokens {
+            let better = usage.total_tokens > current.total_tokens
+                || (usage.total_tokens == current.total_tokens
+                    && usage.input_tokens > current.input_tokens);
+            if better {
                 *current = usage.clone();
             }
         })
@@ -237,7 +501,8 @@ fn retain_greatest_session_usage(
 
 fn scan_home(cache: &Mutex<TokenUsageCache>, home: &Path) -> Result<TokenUsageSummary, String> {
     let roots = usage_roots(home);
-    if roots.iter().all(|root| !root.exists()) {
+    let state_dbs = state_sqlite_paths(home);
+    if roots.iter().all(|root| !root.exists()) && state_dbs.is_empty() {
         return Err("Codex session history was not found.".into());
     }
 
@@ -246,10 +511,33 @@ fn scan_home(cache: &Mutex<TokenUsageCache>, home: &Path) -> Result<TokenUsageSu
         collect_jsonl_files(root, &mut paths);
     }
     let active_paths: HashSet<PathBuf> = paths.iter().cloned().collect();
+    let active_dbs: HashSet<PathBuf> = state_dbs.iter().cloned().collect();
     let mut cache = cache
         .lock()
         .map_err(|_| "Token usage cache is unavailable.".to_string())?;
     cache.files.retain(|path, _| active_paths.contains(path));
+    cache.state_dbs.retain(|path, _| active_dbs.contains(path));
+
+    for db_path in state_dbs {
+        let Some(fingerprint) = db_fingerprint(&db_path) else {
+            continue;
+        };
+        if cache.state_dbs.get(&db_path) == Some(&fingerprint) {
+            continue;
+        }
+        if let Some(rows) = state_db::read_thread_tokens(&db_path) {
+            for (session_id, total_tokens) in rows {
+                let usage = SessionUsage {
+                    session_id,
+                    has_session_meta: true,
+                    total_tokens,
+                    ..SessionUsage::default()
+                };
+                retain_greatest_session_usage(&mut cache.sessions, &usage);
+            }
+            cache.state_dbs.insert(db_path, fingerprint);
+        }
+    }
 
     for path in paths {
         if let Some(refreshed) = refresh_cached_file(&path, cache.files.get(&path)) {
@@ -294,26 +582,31 @@ pub fn scan_conversation(
         };
     };
 
-    let refreshed_cached_files = if discover {
-        false
+    let (refreshed_cached_files, cached_session_hit) = if discover {
+        (false, false)
     } else {
-        cache.lock().ok().is_some_and(|mut cache| {
-            let paths: Vec<PathBuf> = cache
-                .files
-                .iter()
-                .filter(|(_, cached)| cached.usage.session_id == conversation_id)
-                .map(|(path, _)| path.clone())
-                .collect();
-            for path in &paths {
-                if let Some(refreshed) = refresh_cached_file(path, cache.files.get(path)) {
-                    retain_greatest_session_usage(&mut cache.sessions, &refreshed.usage);
-                    cache.files.insert(path.clone(), refreshed);
+        cache
+            .lock()
+            .ok()
+            .map(|mut cache| {
+                let paths: Vec<PathBuf> = cache
+                    .files
+                    .iter()
+                    .filter(|(_, cached)| cached.usage.session_id == conversation_id)
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                for path in &paths {
+                    if let Some(refreshed) = refresh_cached_file(path, cache.files.get(path)) {
+                        retain_greatest_session_usage(&mut cache.sessions, &refreshed.usage);
+                        cache.files.insert(path.clone(), refreshed);
+                    }
                 }
-            }
-            !paths.is_empty()
-        })
+                let hit = cache.sessions.contains_key(conversation_id);
+                (!paths.is_empty(), hit)
+            })
+            .unwrap_or((false, false))
     };
-    if discover || !refreshed_cached_files {
+    if discover || (!refreshed_cached_files && !cached_session_hit) {
         let _ = scan(cache);
     }
     let total_tokens = cache.lock().ok().and_then(|cache| {
@@ -460,5 +753,84 @@ mod tests {
         assert_eq!(after.session_count, 1);
 
         fs::remove_dir_all(&home).expect("temporary history should be removed");
+    }
+
+    #[test]
+    fn selects_and_sorts_only_numeric_state_sqlite_files() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after the Unix epoch")
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "quota-beacon-state-paths-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&home).unwrap();
+        for name in [
+            "state_10.sqlite",
+            "state_5.sqlite",
+            "state_x.sqlite",
+            "state_.sqlite",
+            "thread_history_1.sqlite",
+            "turn_metadata_1.sqlite",
+        ] {
+            fs::write(home.join(name), b"").unwrap();
+        }
+        let found: Vec<String> = super::state_sqlite_paths(&home)
+            .into_iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(found, vec!["state_5.sqlite", "state_10.sqlite"]);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merges_state_sqlite_history_with_live_jsonl_without_double_counting() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after the Unix epoch")
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "quota-beacon-state-merge-{}-{unique}",
+            std::process::id()
+        ));
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("session-1.jsonl"), SESSION_LOG).unwrap();
+
+        let db_path = home.join("state_5.sqlite");
+        super::state_db::exec_sql_for_test(
+            &db_path,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, tokens_used INTEGER NOT NULL);
+             INSERT INTO threads (id, tokens_used) VALUES ('session-1', 270);
+             INSERT INTO threads (id, tokens_used) VALUES ('compressed-1', 1000);
+             INSERT INTO threads (id, tokens_used) VALUES ('empty-1', 0);",
+        )
+        .expect("temporary state_5.sqlite should be created");
+
+        let cache = Mutex::new(TokenUsageCache::default());
+        let first = scan_home(&cache, &home).expect("scan with state_5.sqlite should succeed");
+        assert_eq!(first.session_count, 2);
+        assert_eq!(first.total_tokens, 1270);
+        // Equal total_tokens keeps JSONL breakdown fields.
+        assert_eq!(first.input_tokens, 250);
+
+        let compressed = super::scan_conversation(&cache, Some("compressed-1"), false);
+        assert_eq!(compressed.total_tokens, Some(1000));
+
+        // Simulate WAL/DB update for an existing compressed thread.
+        super::state_db::exec_sql_for_test(
+            &db_path,
+            "UPDATE threads SET tokens_used = 1500 WHERE id = 'compressed-1';
+             INSERT INTO threads (id, tokens_used) VALUES ('compressed-2', 500);",
+        )
+        .expect("state_5.sqlite update should succeed");
+        let second = scan_home(&cache, &home).expect("rescan after sqlite update should succeed");
+        assert_eq!(second.session_count, 3);
+        assert_eq!(second.total_tokens, 2270);
+        assert_eq!(second.input_tokens, 250);
+
+        fs::remove_dir_all(&home).unwrap();
     }
 }
