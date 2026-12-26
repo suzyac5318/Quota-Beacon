@@ -99,6 +99,7 @@ Quota Beacon 是基于 React、TypeScript、Vite、Tauri 2 和 Rust 的 Windows/
 - 用户授权修改、构建、安装、本地提交或创建本地标签，均不代表授权 GitHub 写入。未经明确允许，不执行 `git push`，不创建 PR、Release 或其他远端内容，也不覆盖 Git 历史。
 - 替换本机运行程序前先备份上一版可执行文件。
 - 用户要求“修改后验收”“交付”或“安装”时，默认同时授权：备份当前安装 EXE、停止本项目旧进程、用本次已验证构建替换安装文件、重新启动并执行安装后运行检查；替换失败时优先恢复备份。若用户明确要求只改源码、不要安装或不要重启，则以该次限制为准。
+- 每次修改、替换或停止本机运行程序后，必须通过桌面外壳同步调用 `& explorer.exe "C:\Users\AC\AppData\Local\Quota Beacon Aggregate\quota-float.exe"` 并等待约 2 秒让桌面 Explorer 完成拉起（不得仅用临时 PowerShell 会话内 `Start-Process` 直接拉起 EXE 或无等待退出，否则会随命令会话结束被一并终止）；且必须在**另一条后续命令**中再次确认 `quota-float` 进程仍处于存活响应状态。
 - 临时截图、浏览器记录和构建缓存不得加入 Git。
 - 不提交 Codex 登录信息、access token、`.codex`、`.env*`、个人截图或原始额度响应。
 
