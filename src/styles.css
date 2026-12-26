@@ -193,9 +193,10 @@ button, input { font: inherit; }
 .token-cumulative { display: grid; justify-items: end; }
 .token-total small { margin-top: 2px; font-size: 9px; font-weight: 600; line-height: 12px; letter-spacing: .09em; text-transform: uppercase; }
 .token-total--loading .token-cumulative strong, .token-total--unavailable .token-cumulative strong { color: #454d58; font-size: 16px; letter-spacing: 0; }
-.quota-card--antigravity .metric-row { top: 68px; grid-template-columns: 90px minmax(0, 1fr) 74px; gap: 6px; align-items: start; }
-.pool-primary-block, .pool-claude-short { display: flex; flex-direction: column; justify-content: flex-start; align-items: flex-start; gap: 10px; width: 100%; min-width: 0; }
-.pool-claude-short { justify-self: start; }
+.quota-card--antigravity .metric-row { top: 68px; grid-template-columns: max-content minmax(0, 1fr) 74px; gap: 6px; align-items: start; }
+.pool-primary-block, .pool-claude-short { display: flex; flex-direction: column; justify-content: flex-start; align-items: center; gap: 10px; width: fit-content; min-width: 0; }
+.pool-primary-block { justify-self: start; }
+.pool-claude-short { justify-self: center; }
 .pool-primary-label { margin: 0; color: #39424d; font-size: 13px; font-weight: 600; line-height: 16px; white-space: nowrap; }
 .quota-card--antigravity .primary-metric { margin: 0; letter-spacing: -.06em; }
 .quota-card--antigravity .primary-metric span { font-size: 54px; font-weight: 600; line-height: 1; letter-spacing: -.06em; font-variant-numeric: proportional-nums; }

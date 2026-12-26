@@ -34,14 +34,16 @@ describe("antigravity metric row alignment", () => {
     };
 
     const metricRow = rule(".quota-card--antigravity .metric-row");
-    expect(metricRow).toContain("grid-template-columns: 90px minmax(0, 1fr) 74px");
+    expect(metricRow).toContain("grid-template-columns: max-content minmax(0, 1fr) 74px");
     expect(metricRow).toContain("align-items: start");
 
     const blocks = rule(".pool-primary-block, .pool-claude-short");
     expect(blocks).toContain("gap: 10px");
     expect(blocks).toContain("justify-content: flex-start");
-    expect(blocks).toContain("align-items: flex-start");
-    expect(rule(".pool-claude-short")).toContain("justify-self: start");
+    expect(blocks).toContain("align-items: center");
+    expect(blocks).toContain("width: fit-content");
+    expect(rule(".pool-primary-block")).toContain("justify-self: start");
+    expect(rule(".pool-claude-short")).toContain("justify-self: center");
 
     const primaryMetric = rule(".quota-card--antigravity .primary-metric");
     expect(primaryMetric).toContain("margin: 0");
