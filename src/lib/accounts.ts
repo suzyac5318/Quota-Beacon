@@ -141,16 +141,28 @@ export async function listenAccountEvents(handlers: {
   onThemeChanged?: (theme: AccountWindowTheme) => void;
   onClosed?: () => void;
   onError?: (message: string) => void;
+  onSnapshotsUpdated?: () => void;
 }): Promise<() => void> {
   if (!isTauri()) return () => undefined;
   const { listen } = await import("@tauri-apps/api/event");
-  const unlistenVault = await listen<AccountVault>("account-vault-changed", (event) => handlers.onVault(event.payload));
-  const unlistenSwitched = await listen<AccountSwitchOutcome>("account-switch-completed", (event) => handlers.onSwitched?.(event.payload));
-  const unlistenOpened = await listen<AccountWindowTheme>("account-switcher-opened", (event) => handlers.onOpened?.(event.payload));
-  const unlistenTheme = await listen<AccountWindowTheme>("account-switcher-theme-changed", (event) => handlers.onThemeChanged?.(event.payload));
-  const unlistenClosed = await listen("account-switcher-closed", () => handlers.onClosed?.());
-  const unlistenError = await listen<string>("account-operation-error", (event) => handlers.onError?.(event.payload));
-  return () => { unlistenVault(); unlistenSwitched(); unlistenOpened(); unlistenTheme(); unlistenClosed(); unlistenError(); };
+  const [
+    unlistenVault,
+    unlistenSwitched,
+    unlistenOpened,
+    unlistenTheme,
+    unlistenClosed,
+    unlistenError,
+    unlistenSnapshots,
+  ] = await Promise.all([
+    listen<AccountVault>("account-vault-changed", (event) => handlers.onVault(event.payload)),
+    listen<AccountSwitchOutcome>("account-switch-completed", (event) => handlers.onSwitched?.(event.payload)),
+    listen<AccountWindowTheme>("account-switcher-opened", (event) => handlers.onOpened?.(event.payload)),
+    listen<AccountWindowTheme>("account-switcher-theme-changed", (event) => handlers.onThemeChanged?.(event.payload)),
+    listen("account-switcher-closed", () => handlers.onClosed?.()),
+    listen<string>("account-operation-error", (event) => handlers.onError?.(event.payload)),
+    listen("snapshots-updated", () => handlers.onSnapshotsUpdated?.()),
+  ]);
+  return () => { unlistenVault(); unlistenSwitched(); unlistenOpened(); unlistenTheme(); unlistenClosed(); unlistenError(); unlistenSnapshots(); };
 }
 
 export function accountCopy(language: Language) {

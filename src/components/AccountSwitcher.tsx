@@ -36,6 +36,7 @@ export function AccountSwitcher() {
   const [draft, setDraft] = useState("");
   const dialogRef = useRef<HTMLDialogElement>(null);
   const aliasInputRef = useRef<HTMLInputElement>(null);
+  const refreshWeeklyQuotasRef = useRef<(() => Promise<void>) | null>(null);
   const t = useMemo(() => accountCopy(language), [language]);
 
   useEffect(() => {
@@ -49,6 +50,7 @@ export function AccountSwitcher() {
       onOpened: (theme) => { setNotice(null); setAction(null); setWindowTheme(theme); setAddFormOpen(false); setAlias(""); },
       onThemeChanged: setWindowTheme,
       onError: setNotice,
+      onSnapshotsUpdated: () => { void refreshWeeklyQuotasRef.current?.(); },
     }).then((value) => { if (disposed) value(); else cleanup = value; });
     return () => { disposed = true; cleanup(); };
   }, [t.switched]);
@@ -64,7 +66,6 @@ export function AccountSwitcher() {
   useEffect(() => {
     let disposed = false;
     let inFlight = false;
-    setWeeklyQuotas(new Map());
     const refreshWeeklyQuotas = async () => {
       if (inFlight) return;
       inFlight = true;
@@ -77,9 +78,10 @@ export function AccountSwitcher() {
         inFlight = false;
       }
     };
+    refreshWeeklyQuotasRef.current = refreshWeeklyQuotas;
     void refreshWeeklyQuotas();
     const timer = window.setInterval(() => void refreshWeeklyQuotas(), 10_000);
-    return () => { disposed = true; window.clearInterval(timer); };
+    return () => { disposed = true; refreshWeeklyQuotasRef.current = null; window.clearInterval(timer); };
   }, [vault?.activeProfileId]);
 
   useEffect(() => {

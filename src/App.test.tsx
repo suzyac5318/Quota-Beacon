@@ -60,6 +60,8 @@ const accountHarness = vi.hoisted(() => ({
   desktopHandlers: null as null | {
     onRefresh: (mode: "auto" | "manual" | "account-relogin") => void;
     onFocusLost: () => void;
+    onAntigravitySnapshot?: (value: ProviderSnapshot) => void;
+    onAntigravityAccountChanged?: () => void;
     onSnapshotsUpdated?: (values: ProviderSnapshot[]) => void;
   },
 }));
@@ -544,6 +546,64 @@ describe("quota refresh coordination", () => {
     await act(async () => resolveNext([liveNext]));
     await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("65"));
     expect(view.container.querySelector(".quota-card--ok")).not.toBeNull();
+    view.unmount();
+  });
+
+  it("clears old Antigravity quota immediately on account change and displays new snapshot when pushed", async () => {
+    vi.mocked(getPreferences).mockResolvedValueOnce({ ...preferences, pinnedProvider: "antigravity" });
+    vi.mocked(fetchSnapshots).mockResolvedValue([snapshot]);
+    vi.mocked(fetchAntigravitySnapshot).mockResolvedValueOnce(antigravitySnapshot);
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("75"));
+    await waitFor(() => expect(accountHarness.desktopHandlers?.onAntigravityAccountChanged).toBeTypeOf("function"));
+
+    act(() => accountHarness.desktopHandlers?.onAntigravityAccountChanged?.());
+    await waitFor(() => expect(view.container.querySelector(".loading-card")).not.toBeNull());
+    expect(view.queryByRole("progressbar")).toBeNull();
+
+    const nextAgy: ProviderSnapshot = {
+      ...antigravitySnapshot,
+      shortWindow: { ...antigravitySnapshot.shortWindow!, remainingPercent: 41 },
+      modelPools: [
+        {
+          id: "gemini-models",
+          name: "Gemini Models",
+          shortWindow: { remainingPercent: 41, resetsAt: null, windowSeconds: 18_000 },
+          weeklyWindow: { remainingPercent: 80, resetsAt: null, windowSeconds: 604_800 },
+        },
+      ],
+    };
+    act(() => accountHarness.desktopHandlers?.onAntigravitySnapshot?.(nextAgy));
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("41"));
+    expect(view.container.querySelector(".loading-card")).toBeNull();
+    view.unmount();
+  });
+
+  it("applies backend snapshots-updated push after an account switch", async () => {
+    let resolveNext!: (value: ProviderSnapshot[]) => void;
+    const pushedNext: ProviderSnapshot = {
+      ...snapshot,
+      shortWindow: { ...snapshot.shortWindow!, remainingPercent: 29 },
+      status: "ok",
+    };
+    vi.mocked(fetchSnapshots)
+      .mockResolvedValueOnce([snapshot])
+      .mockReturnValueOnce(new Promise<ProviderSnapshot[]>((resolve) => { resolveNext = resolve; }));
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getAllByText("74")).toHaveLength(2));
+    await waitFor(() => expect(accountHarness.handlers).not.toBeNull());
+    await waitFor(() => expect(accountHarness.desktopHandlers?.onSnapshotsUpdated).toBeTypeOf("function"));
+
+    act(() => accountHarness.handlers?.onSwitched?.());
+    await waitFor(() => expect(view.container.querySelector(".loading-card")).not.toBeNull());
+
+    act(() => accountHarness.desktopHandlers?.onSnapshotsUpdated?.([pushedNext]));
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("29"));
+    expect(view.container.querySelector(".quota-card--ok")).not.toBeNull();
+
+    await act(async () => resolveNext([pushedNext]));
     view.unmount();
   });
 });

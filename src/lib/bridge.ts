@@ -400,6 +400,7 @@ export async function listenDesktopEvents(handlers: {
   onFocusLost: () => void;
   onConversationTokenUsage: (value: ConversationTokenUsage) => void;
   onAntigravitySnapshot?: (value: ProviderSnapshot) => void;
+  onAntigravityAccountChanged?: () => void;
   onSnapshotsUpdated?: (values: ProviderSnapshot[]) => void;
 }): Promise<() => void> {
   if (!isTauri()) return () => undefined;
@@ -410,6 +411,7 @@ export async function listenDesktopEvents(handlers: {
     unlistenFocusLost,
     unlistenConversationTokenUsage,
     unlistenAntigravity,
+    unlistenAntigravityAccount,
     unlistenSnapshots,
   ] = await Promise.all([
     listen<WidgetPreferences>("preferences-changed", (event) => handlers.onPreferences(event.payload)),
@@ -419,6 +421,7 @@ export async function listenDesktopEvents(handlers: {
     listen("widget-focus-lost", handlers.onFocusLost),
     listen<ConversationTokenUsage>("conversation-token-usage", (event) => handlers.onConversationTokenUsage(event.payload)),
     listen<ProviderSnapshot>("antigravity-snapshot-updated", (event) => handlers.onAntigravitySnapshot?.(event.payload)),
+    listen("antigravity-account-changed", () => handlers.onAntigravityAccountChanged?.()),
     listen<ProviderSnapshot[]>("snapshots-updated", (event) => handlers.onSnapshotsUpdated?.(event.payload)),
   ]);
   return () => {
@@ -427,6 +430,7 @@ export async function listenDesktopEvents(handlers: {
     unlistenFocusLost();
     unlistenConversationTokenUsage();
     unlistenAntigravity();
+    unlistenAntigravityAccount();
     unlistenSnapshots();
   };
 }

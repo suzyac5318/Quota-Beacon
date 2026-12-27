@@ -13,7 +13,8 @@ import type { ConversationTokenUsage, ProviderId, ProviderSnapshot, TokenUsageSt
 
 const DEFAULT_PREFS: WidgetPreferences = { locked: false, alwaysOnTop: true, pinnedProvider: null, autoRotateSeconds: 12, language: "zh-CN", paletteColors: [...DEFAULT_PALETTE_COLORS] };
 const REFRESH_SCHEDULER_INTERVAL_MS = 1_000;
-const ANTIGRAVITY_REFRESH_INTERVAL_MS = 90_000;
+const ANTIGRAVITY_REFRESH_INTERVAL_MS = 45_000;
+const ANTIGRAVITY_TAB_STALE_MS = 15_000;
 const ANTIGRAVITY_FAILURE_DELAYS_MS = [5_000, 15_000, 30_000] as const;
 const TOKEN_USAGE_REFRESH_INTERVAL_MS = 60_000;
 const HOVER_LIFT_MS = 36;
@@ -44,6 +45,7 @@ export default function App() {
   const [conversationTokenUsage, setConversationTokenUsage] = useState<ConversationTokenUsage>({ conversationId: null, totalTokens: null });
   const [accountVault, setAccountVault] = useState<AccountVault | null>(null);
   const accountRevision = useRef(0);
+  const antigravityRevision = useRef(0);
   const failures = useRef(0);
   const hasSuccessfulRefresh = useRef(false);
   const nextAutoRefreshAt = useRef(0);
@@ -269,6 +271,7 @@ export default function App() {
   }, [applyCodexSnapshots]);
 
   const applyAntigravitySnapshot = useCallback((value: ProviderSnapshot) => {
+    setAntigravityLoading(false);
     const isFailure = value.status !== "ok";
     if (!isFailure) {
       antigravityFailures.current = 0;
@@ -299,11 +302,14 @@ export default function App() {
     if (mode === "auto" && Date.now() < nextAntigravityRefreshAt.current) return Promise.resolve();
 
     setAntigravityLoading(true);
+    const revision = antigravityRevision.current;
     const request = (async () => {
       try {
         const value = await fetchAntigravitySnapshot(mode === "manual");
+        if (revision !== antigravityRevision.current) return;
         applyAntigravitySnapshot(value);
       } catch {
+        if (revision !== antigravityRevision.current) return;
         const index = Math.min(antigravityFailures.current, ANTIGRAVITY_FAILURE_DELAYS_MS.length - 1);
         antigravityFailures.current = Math.min(antigravityFailures.current + 1, ANTIGRAVITY_FAILURE_DELAYS_MS.length);
         nextAntigravityRefreshAt.current = Date.now() + ANTIGRAVITY_FAILURE_DELAYS_MS[index];
@@ -323,7 +329,9 @@ export default function App() {
               message: "Antigravity quota is temporarily unavailable. It will retry automatically.",
             });
       } finally {
-        setAntigravityLoading(false);
+        if (revision === antigravityRevision.current) {
+          setAntigravityLoading(false);
+        }
       }
     })();
     antigravityInFlight.current = request;
@@ -568,8 +576,16 @@ export default function App() {
       },
       onConversationTokenUsage: setConversationTokenUsage,
       onAntigravitySnapshot: applyAntigravitySnapshot,
+      onAntigravityAccountChanged: () => {
+        antigravityRevision.current += 1;
+        antigravityFailures.current = 0;
+        nextAntigravityRefreshAt.current = 0;
+        previousPrimary.current.delete("antigravity");
+        setAntigravitySnapshot(null);
+        setAntigravityLoading(true);
+      },
       onSnapshotsUpdated: (values) => {
-        if (accountRevision.current === 0 && values.length > 0) {
+        if (values.length > 0) {
           applyCodexSnapshots(values);
         }
       },
@@ -599,14 +615,19 @@ export default function App() {
   }, [refreshTokenUsage]);
 
   useEffect(() => {
-    const refreshWhenActive = () => { if (document.visibilityState === "visible") void refresh("auto"); };
+    const refreshWhenActive = () => {
+      if (document.visibilityState === "visible") {
+        void refresh("auto");
+        void refreshAntigravity("auto");
+      }
+    };
     window.addEventListener("focus", refreshWhenActive);
     document.addEventListener("visibilitychange", refreshWhenActive);
     return () => {
       window.removeEventListener("focus", refreshWhenActive);
       document.removeEventListener("visibilitychange", refreshWhenActive);
     };
-  }, [refresh]);
+  }, [refresh, refreshAntigravity]);
 
   const codexCurrent = snapshots.find((item) => item.provider === "codex") ?? snapshots[activeIndex % Math.max(1, snapshots.length)];
   const antigravityPendingInitial = selectedProvider === "antigravity"
@@ -653,8 +674,12 @@ export default function App() {
       }
     }
     if (provider === "antigravity") {
-      const needsImmediateRefresh = !antigravitySnapshot || antigravitySnapshot.status !== "ok";
-      void refreshAntigravity(needsImmediateRefresh ? "manual" : "auto");
+      const updatedMs = antigravitySnapshot ? new Date(antigravitySnapshot.updatedAt).getTime() : 0;
+      const isStaleOnSwitch = !antigravitySnapshot
+        || antigravitySnapshot.status !== "ok"
+        || !Number.isFinite(updatedMs)
+        || (Date.now() - updatedMs > ANTIGRAVITY_TAB_STALE_MS);
+      void refreshAntigravity(isStaleOnSwitch ? "manual" : "auto");
     }
     savePreferences({ ...preferences, pinnedProvider: provider });
   }, [antigravitySnapshot, preferences, refreshAntigravity, savePreferences, selectedProvider]);

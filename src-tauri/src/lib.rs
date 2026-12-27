@@ -42,9 +42,14 @@ struct AppState {
     antigravity_cache: Mutex<Option<(Instant, ProviderSnapshot)>>,
     antigravity_last_attempt: Mutex<Option<(Instant, ProviderSnapshot)>>,
     antigravity_cache_path: PathBuf,
+    antigravity_generation: Arc<AtomicU64>,
+    observed_antigravity_login: Mutex<antigravity::AntigravityLoginRevision>,
     account_quota_cache: Mutex<HashMap<String, (u64, Instant, AccountWeeklyQuota)>>,
+    account_snapshot_cache: Mutex<HashMap<String, (Instant, ProviderSnapshot)>>,
     account_generation: AtomicU64,
-    observed_login: Mutex<Option<std::time::SystemTime>>,
+    account_generation_tx: tokio::sync::watch::Sender<u64>,
+    credential_generation: AtomicU64,
+    observed_login: Mutex<Option<(std::time::SystemTime, u64)>>,
     token_usage_cache: Arc<Mutex<token_usage::TokenUsageCache>>,
     latest_conversation_usage: Arc<Mutex<models::ConversationTokenUsage>>,
     palette_generation: AtomicU64,
@@ -55,9 +60,10 @@ struct AppState {
 }
 
 const INACTIVE_ACCOUNT_QUOTA_TTL: Duration = Duration::from_secs(5 * 60);
-const ANTIGRAVITY_CACHE_TTL: Duration = Duration::from_secs(60);
-const ANTIGRAVITY_MANUAL_COOLDOWN: Duration = Duration::from_secs(15);
+const ANTIGRAVITY_CACHE_TTL: Duration = Duration::from_secs(40);
+const ANTIGRAVITY_MANUAL_COOLDOWN: Duration = Duration::from_secs(5);
 const ANTIGRAVITY_FAILURE_COALESCE: Duration = Duration::from_secs(4);
+const ANTIGRAVITY_CACHE_SCHEMA_VERSION_V2: u8 = 2;
 const SNAPSHOT_CACHE_SCHEMA_VERSION: u8 = 1;
 const SNAPSHOT_CACHE_SCHEMA_VERSION_V2: u8 = 2;
 const MAX_PERSISTED_SNAPSHOT_ACCOUNTS: usize = 16;
@@ -265,11 +271,60 @@ struct AccountLoginStatus {
     message: Option<String>,
 }
 
+fn bump_account_generation(state: &AppState) -> u64 {
+    let next = state.account_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = state.account_generation_tx.send(next);
+    next
+}
+
+fn cache_account_snapshot(state: &AppState, account_id: &str, snapshot: &ProviderSnapshot) {
+    if snapshot.status != "ok" {
+        return;
+    }
+    if let Ok(mut cache) = state.account_snapshot_cache.lock() {
+        cache.insert(account_id.to_owned(), (Instant::now(), snapshot.clone()));
+    }
+    if let Err(error) = persist_successful_snapshots(&state.snapshot_cache_path, account_id, &[snapshot.clone()]) {
+        eprintln!("{error}");
+    }
+}
+
+fn spawn_codex_live_refresh(app: AppHandle, expected_generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let _guard = state.fetch_lock.lock().await;
+        if state.account_generation.load(Ordering::SeqCst) != expected_generation {
+            return;
+        }
+        let values = if let Some(values) = cached_snapshots(state.inner(), Some(Duration::from_secs(3)), true) {
+            values
+        } else {
+            fetch_current_account_snapshots(state.inner()).await
+        };
+        if state.account_generation.load(Ordering::SeqCst) == expected_generation {
+            let _ = app.emit_to("widget", "snapshots-updated", values.clone());
+            let _ = app.emit_to("account-switcher", "snapshots-updated", values);
+        }
+    });
+}
+
 async fn fetch_current_account_snapshots(state: &AppState) -> Vec<ProviderSnapshot> {
     const MAX_ACCOUNT_CHANGES_DURING_FETCH: usize = 4;
+    let mut generation_rx = state.account_generation_tx.subscribe();
     for _ in 0..MAX_ACCOUNT_CHANGES_DURING_FETCH {
         let generation = state.account_generation.load(Ordering::SeqCst);
-        let (account_id, snapshot) = codex::fetch_snapshot(&state.client).await;
+        let _ = generation_rx.borrow_and_update();
+        if generation != state.account_generation.load(Ordering::SeqCst) {
+            continue;
+        }
+        let fetched = tokio::select! {
+            biased;
+            _ = generation_rx.changed() => None,
+            result = codex::fetch_snapshot(&state.client) => Some(result),
+        };
+        let Some((account_id, snapshot)) = fetched else {
+            continue;
+        };
         let values = vec![snapshot];
         if generation != state.account_generation.load(Ordering::SeqCst)
             || account_id != current_account_id()
@@ -283,8 +338,8 @@ async fn fetch_current_account_snapshots(state: &AppState) -> Vec<ProviderSnapsh
             && account_id == current_account_id()
         {
             if let Some(account_id) = account_id.as_deref() {
-                if let Err(error) = persist_successful_snapshots(&state.snapshot_cache_path, account_id, &values) {
-                    eprintln!("{error}");
+                if let Some(snapshot) = values.first() {
+                    cache_account_snapshot(state, account_id, snapshot);
                 }
             }
             if generation != state.account_generation.load(Ordering::SeqCst)
@@ -377,6 +432,14 @@ fn get_cached_snapshots_inner(state: &AppState) -> Vec<ProviderSnapshot> {
         return values;
     }
     if let Some(account_id) = current_account_id() {
+        if let Ok(cache) = state.account_snapshot_cache.lock() {
+            if let Some((_, snapshot)) = cache.get(&account_id) {
+                let startup = snapshots_for_startup(std::slice::from_ref(snapshot));
+                if !startup.is_empty() {
+                    return startup;
+                }
+            }
+        }
         if let Ok(cache) = state.startup_snapshot_cache.lock() {
             if let Some((cached_account_id, values)) = cache.as_ref() {
                 if cached_account_id == &account_id && !values.is_empty() {
@@ -393,8 +456,15 @@ fn get_cached_snapshots(state: State<'_, AppState>) -> Vec<ProviderSnapshot> {
     get_cached_snapshots_inner(state.inner())
 }
 
-fn parse_persisted_antigravity_snapshot(raw: &[u8]) -> Option<ProviderSnapshot> {
-    let mut snapshot = serde_json::from_slice::<ProviderSnapshot>(raw).ok()?;
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAntigravityCacheV2 {
+    schema_version: u8,
+    login_revision: String,
+    snapshot: ProviderSnapshot,
+}
+
+fn normalize_antigravity_cached_snapshot(mut snapshot: ProviderSnapshot) -> Option<ProviderSnapshot> {
     if snapshot.provider != "antigravity"
         || snapshot.status != "ok"
         || (snapshot.short_window.is_none() && snapshot.weekly_window.is_none())
@@ -418,26 +488,59 @@ fn parse_persisted_antigravity_snapshot(raw: &[u8]) -> Option<ProviderSnapshot> 
     Some(snapshot)
 }
 
+fn parse_persisted_antigravity_snapshot_for_revision(
+    raw: &[u8],
+    expected_revision: Option<&str>,
+) -> Option<ProviderSnapshot> {
+    if let Ok(cache_v2) = serde_json::from_slice::<PersistedAntigravityCacheV2>(raw) {
+        if cache_v2.schema_version == ANTIGRAVITY_CACHE_SCHEMA_VERSION_V2 {
+            if expected_revision.is_some_and(|expected| cache_v2.login_revision != expected) {
+                return None;
+            }
+            return normalize_antigravity_cached_snapshot(cache_v2.snapshot);
+        }
+    }
+    let snapshot = serde_json::from_slice::<ProviderSnapshot>(raw).ok()?;
+    normalize_antigravity_cached_snapshot(snapshot)
+}
+
+#[cfg(test)]
 fn load_persisted_antigravity_snapshot(path: &PathBuf) -> Option<ProviderSnapshot> {
+    load_persisted_antigravity_snapshot_for_revision(path, None)
+}
+
+fn load_persisted_antigravity_snapshot_for_revision(
+    path: &PathBuf,
+    expected_revision: Option<&str>,
+) -> Option<ProviderSnapshot> {
     let backup = path.with_extension("json.bak");
     fs::read(path)
         .ok()
-        .and_then(|raw| parse_persisted_antigravity_snapshot(&raw))
+        .and_then(|raw| parse_persisted_antigravity_snapshot_for_revision(&raw, expected_revision))
         .or_else(|| {
             fs::read(&backup)
                 .ok()
-                .and_then(|raw| parse_persisted_antigravity_snapshot(&raw))
+                .and_then(|raw| parse_persisted_antigravity_snapshot_for_revision(&raw, expected_revision))
         })
 }
 
-fn persist_antigravity_snapshot(path: &PathBuf, snapshot: &ProviderSnapshot) -> Result<(), String> {
+fn persist_antigravity_snapshot_with_revision(
+    path: &PathBuf,
+    snapshot: &ProviderSnapshot,
+    login_revision: &str,
+) -> Result<(), String> {
     if snapshot.status != "ok" {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|_| "failed to create antigravity cache directory".to_string())?;
     }
-    let serialized = serde_json::to_vec(snapshot)
+    let cache = PersistedAntigravityCacheV2 {
+        schema_version: ANTIGRAVITY_CACHE_SCHEMA_VERSION_V2,
+        login_revision: login_revision.to_owned(),
+        snapshot: snapshot.clone(),
+    };
+    let serialized = serde_json::to_vec(&cache)
         .map_err(|_| "failed to serialize antigravity snapshot cache".to_string())?;
     let temporary = path.with_extension("json.tmp");
     let backup = path.with_extension("json.bak");
@@ -457,6 +560,15 @@ fn persist_antigravity_snapshot(path: &PathBuf, snapshot: &ProviderSnapshot) -> 
     Ok(())
 }
 
+fn clear_antigravity_caches(state: &AppState) {
+    if let Ok(mut cache) = state.antigravity_cache.lock() {
+        *cache = None;
+    }
+    if let Ok(mut last_attempt) = state.antigravity_last_attempt.lock() {
+        *last_attempt = None;
+    }
+}
+
 fn cached_antigravity_snapshot(state: &AppState, ttl: Option<Duration>, only_ok: bool) -> Option<ProviderSnapshot> {
     let cache = state.antigravity_cache.lock().ok()?;
     let (time, snapshot) = cache.as_ref()?;
@@ -470,8 +582,9 @@ fn cached_antigravity_snapshot(state: &AppState, ttl: Option<Duration>, only_ok:
 }
 
 fn get_cached_antigravity_snapshot_inner(state: &AppState) -> Option<ProviderSnapshot> {
+    let expected_revision = antigravity::login_revision().fingerprint();
     cached_antigravity_snapshot(state, None, false)
-        .or_else(|| load_persisted_antigravity_snapshot(&state.antigravity_cache_path))
+        .or_else(|| load_persisted_antigravity_snapshot_for_revision(&state.antigravity_cache_path, Some(&expected_revision)))
 }
 
 #[tauri::command]
@@ -522,48 +635,88 @@ fn recent_antigravity_attempt(
     }
 }
 
-async fn refresh_antigravity_inner(app: &AppHandle, state: &AppState, force: bool) -> ProviderSnapshot {
+async fn refresh_antigravity_inner(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+    bypass_cache: bool,
+) -> ProviderSnapshot {
     let cache_ttl = if force { ANTIGRAVITY_MANUAL_COOLDOWN } else { ANTIGRAVITY_CACHE_TTL };
-    if let Some(snapshot) = cached_antigravity_snapshot(state, Some(cache_ttl), true) {
-        return snapshot;
-    }
-    let _guard = state.antigravity_fetch_lock.lock().await;
-    if let Some(snapshot) = cached_antigravity_snapshot(state, Some(cache_ttl), true) {
-        return snapshot;
-    }
-    if let Ok(last_attempt) = state.antigravity_last_attempt.lock() {
-        if let Some(snapshot) = recent_antigravity_attempt(last_attempt.as_ref(), force) {
+    if !bypass_cache {
+        if let Some(snapshot) = cached_antigravity_snapshot(state, Some(cache_ttl), true) {
             return snapshot;
         }
     }
-    let snapshot = tauri::async_runtime::spawn_blocking(antigravity::fetch_snapshot_blocking)
-        .await
-        .unwrap_or_else(|_| {
-            ProviderSnapshot::failure_for(
+    let _guard = state.antigravity_fetch_lock.lock().await;
+    if !bypass_cache {
+        if let Some(snapshot) = cached_antigravity_snapshot(state, Some(cache_ttl), true) {
+            return snapshot;
+        }
+        if let Ok(last_attempt) = state.antigravity_last_attempt.lock() {
+            if let Some(snapshot) = recent_antigravity_attempt(last_attempt.as_ref(), force) {
+                return snapshot;
+            }
+        }
+    }
+
+    const MAX_ANTIGRAVITY_LOGIN_CHANGES: usize = 3;
+    for _ in 0..MAX_ANTIGRAVITY_LOGIN_CHANGES {
+        let expected_generation = state.antigravity_generation.load(Ordering::SeqCst);
+        let login_fp = antigravity::login_revision().fingerprint();
+        let gen_arc = Arc::clone(&state.antigravity_generation);
+        let fetched = tauri::async_runtime::spawn_blocking(move || {
+            antigravity::fetch_snapshot_blocking_with_cancel(Some((&gen_arc, expected_generation)))
+        })
+        .await;
+        let snapshot = match fetched {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => continue,
+            Err(_) => ProviderSnapshot::failure_for(
                 "antigravity",
                 "ANTIGRAVITY",
                 "unavailable",
                 "Antigravity quota is temporarily unavailable. It will retry automatically.",
-            )
-        });
-    if let Ok(mut last_attempt) = state.antigravity_last_attempt.lock() {
-        *last_attempt = Some((Instant::now(), snapshot.clone()));
+            ),
+        };
+        if state.antigravity_generation.load(Ordering::SeqCst) != expected_generation {
+            continue;
+        }
+        if let Ok(mut last_attempt) = state.antigravity_last_attempt.lock() {
+            *last_attempt = Some((Instant::now(), snapshot.clone()));
+        }
+        if snapshot.status == "ok" {
+            if let Ok(mut cache) = state.antigravity_cache.lock() {
+                *cache = Some((Instant::now(), snapshot.clone()));
+            }
+            if let Err(error) = persist_antigravity_snapshot_with_revision(
+                &state.antigravity_cache_path,
+                &snapshot,
+                &login_fp,
+            ) {
+                eprintln!("{error}");
+            }
+            let _ = app.emit_to("widget", "antigravity-snapshot-updated", snapshot.clone());
+        } else if snapshot.status == "signed_out" {
+            if let Ok(mut cache) = state.antigravity_cache.lock() {
+                *cache = Some((Instant::now(), snapshot.clone()));
+            }
+            let _ = app.emit_to("widget", "antigravity-snapshot-updated", snapshot.clone());
+        } else if bypass_cache {
+            let _ = app.emit_to("widget", "antigravity-snapshot-updated", snapshot.clone());
+        }
+        return snapshot;
     }
-    if snapshot.status == "ok" {
-        if let Ok(mut cache) = state.antigravity_cache.lock() {
-            *cache = Some((Instant::now(), snapshot.clone()));
-        }
-        if let Err(error) = persist_antigravity_snapshot(&state.antigravity_cache_path, &snapshot) {
-            eprintln!("{error}");
-        }
-        let _ = app.emit_to("widget", "antigravity-snapshot-updated", snapshot.clone());
-    } else if snapshot.status == "signed_out" {
-        if let Ok(mut cache) = state.antigravity_cache.lock() {
-            *cache = Some((Instant::now(), snapshot.clone()));
-        }
-        let _ = app.emit_to("widget", "antigravity-snapshot-updated", snapshot.clone());
+
+    let fallback = ProviderSnapshot::failure_for(
+        "antigravity",
+        "ANTIGRAVITY",
+        "unavailable",
+        "Antigravity account changed repeatedly while quota was refreshing.",
+    );
+    if bypass_cache {
+        let _ = app.emit_to("widget", "antigravity-snapshot-updated", fallback.clone());
     }
-    snapshot
+    fallback
 }
 
 #[tauri::command]
@@ -572,7 +725,7 @@ async fn get_antigravity_snapshot(
     force: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<ProviderSnapshot, String> {
-    Ok(refresh_antigravity_inner(&app, state.inner(), force.unwrap_or(false)).await)
+    Ok(refresh_antigravity_inner(&app, state.inner(), force.unwrap_or(false), false).await)
 }
 
 #[tauri::command]
@@ -677,83 +830,102 @@ async fn get_account_weekly_quotas(
         cache.retain(|profile_id, _| profile_ids.contains(profile_id));
     }
 
-    let mut quotas = Vec::with_capacity(profile_ids.len());
-    for profile_id in profile_ids {
+    let mut quotas: HashMap<String, AccountWeeklyQuota> = HashMap::new();
+    let mut pending_fetches: Vec<(String, u64, Result<Vec<u8>, String>)> = Vec::new();
+    let current_credential_generation = state.credential_generation.load(Ordering::SeqCst);
+
+    for profile_id in &profile_ids {
         if vault_view.active_profile_id.as_deref() == Some(profile_id.as_str()) {
             let snapshot = cached_snapshots(state.inner(), None, false)
-                .and_then(|values| values.first().cloned());
-            quotas.push(match snapshot {
-                Some(snapshot) => weekly_quota_from_snapshot(profile_id, snapshot),
-                None => AccountWeeklyQuota {
-                    profile_id,
-                    remaining_percent: None,
-                    status: "loading".into(),
-                    message: None,
+                .and_then(|values| values.first().cloned())
+                .or_else(|| get_cached_snapshots_inner(state.inner()).into_iter().next());
+            quotas.insert(
+                profile_id.clone(),
+                match snapshot {
+                    Some(snapshot) => weekly_quota_from_snapshot(profile_id.clone(), snapshot),
+                    None => AccountWeeklyQuota {
+                        profile_id: profile_id.clone(),
+                        remaining_percent: None,
+                        status: "loading".into(),
+                        message: None,
+                    },
                 },
-            });
+            );
             continue;
         }
 
-        let current_generation = state.account_generation.load(Ordering::SeqCst);
         let cached = state
             .account_quota_cache
             .lock()
             .ok()
-            .and_then(|cache| cache.get(&profile_id).cloned())
+            .and_then(|cache| cache.get(profile_id).cloned())
             .filter(|(generation, updated_at, _)| {
                 inactive_account_quota_cache_is_current(
                     *generation,
-                    current_generation,
+                    current_credential_generation,
                     *updated_at,
                 )
             })
             .map(|(_, _, quota)| quota);
         if let Some(cached) = cached {
-            quotas.push(cached);
+            quotas.insert(profile_id.clone(), cached);
             continue;
         }
 
-        const MAX_CREDENTIAL_CHANGES_DURING_FETCH: usize = 3;
-        let mut refreshed = None;
-        for _ in 0..MAX_CREDENTIAL_CHANGES_DURING_FETCH {
-            let generation = state.account_generation.load(Ordering::SeqCst);
-            let credentials = state
-                .account_vault
-                .lock()
-                .map_err(|_| "Account storage is busy.".to_string())?
-                .read_profile_credentials(&profile_id);
-            let quota = match credentials {
-                Ok(raw) => weekly_quota_from_snapshot(
-                    profile_id.clone(),
-                    codex::fetch_snapshot_from_bytes(&state.client, &raw).await,
-                ),
-                Err(message) => AccountWeeklyQuota {
-                    profile_id: profile_id.clone(),
-                    remaining_percent: None,
-                    status: "signed_out".into(),
-                    message: Some(message),
-                },
-            };
-            if generation != state.account_generation.load(Ordering::SeqCst) {
-                continue;
+        let credentials = state
+            .account_vault
+            .lock()
+            .map_err(|_| "Account storage is busy.".to_string())?
+            .read_profile_credentials(profile_id);
+        pending_fetches.push((profile_id.clone(), current_credential_generation, credentials));
+    }
+
+    let mut handles = Vec::with_capacity(pending_fetches.len());
+    for (profile_id, generation, credentials) in pending_fetches {
+        let client = state.client.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            match credentials {
+                Ok(raw) => {
+                    let account_id = codex::credential_identity(&raw).ok().map(|id| id.account_id);
+                    let snapshot = codex::fetch_snapshot_from_bytes(&client, &raw).await;
+                    let quota = weekly_quota_from_snapshot(profile_id.clone(), snapshot.clone());
+                    (profile_id, generation, account_id, Some(snapshot), quota)
+                }
+                Err(message) => {
+                    let quota = AccountWeeklyQuota {
+                        profile_id: profile_id.clone(),
+                        remaining_percent: None,
+                        status: "signed_out".into(),
+                        message: Some(message),
+                    };
+                    (profile_id, generation, None, None, quota)
+                }
             }
+        }));
+    }
+
+    for handle in handles {
+        let Ok((profile_id, generation, account_id, snapshot, quota)) = handle.await else {
+            continue;
+        };
+        if generation == state.credential_generation.load(Ordering::SeqCst) {
             if let Ok(mut cache) = state.account_quota_cache.lock() {
                 cache.insert(
                     profile_id.clone(),
                     (generation, Instant::now(), quota.clone()),
                 );
             }
-            refreshed = Some(quota);
-            break;
+            if let (Some(account_id), Some(snapshot)) = (account_id.as_deref(), snapshot.as_ref()) {
+                cache_account_snapshot(state.inner(), account_id, snapshot);
+            }
         }
-        quotas.push(refreshed.unwrap_or_else(|| AccountWeeklyQuota {
-            profile_id,
-            remaining_percent: None,
-            status: "unavailable".into(),
-            message: Some("Account changed repeatedly while quota was refreshing.".into()),
-        }));
+        quotas.insert(profile_id, quota);
     }
-    Ok(quotas)
+
+    Ok(profile_ids
+        .into_iter()
+        .filter_map(|profile_id| quotas.remove(&profile_id))
+        .collect())
 }
 
 #[tauri::command]
@@ -802,21 +974,30 @@ fn delete_account(
         .lock()
         .map_err(|_| "Account storage is busy.".to_string())?
         .delete(&profile_id)?;
+    state.credential_generation.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut cache) = state.account_quota_cache.lock() {
+        cache.remove(&profile_id);
+    }
     let _ = app.emit_to("widget", "account-vault-changed", view.clone());
     let _ = app.emit_to("account-switcher", "account-vault-changed", view.clone());
     let _ = refresh_tray_menu(&app);
     Ok(view)
 }
 
-fn login_revision() -> Option<std::time::SystemTime> {
-    std::fs::metadata(codex::auth_path()?).ok()?.modified().ok()
+fn login_revision() -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(codex::auth_path()?).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 // An explicit switch already notifies the widget. Only notify again if Desktop
 // writes a different revision, including a subsequent sign-out or token refresh.
-fn observe_login(last: &Mutex<Option<std::time::SystemTime>>, next: Option<std::time::SystemTime>) -> bool {
+fn observe_login<T: PartialEq>(last: &Mutex<T>, next: T) -> bool {
     let Ok(mut previous) = last.lock() else { return true };
-    std::mem::replace(&mut *previous, next) != next
+    if *previous == next {
+        return false;
+    }
+    *previous = next;
+    true
 }
 
 async fn switch_account_internal(
@@ -834,12 +1015,13 @@ async fn switch_account_internal(
         .map_err(|_| "Account storage is busy.".to_string())?
         .switch_to(profile_id)?;
     observe_login(&state.observed_login, login_revision());
-    state.account_generation.fetch_add(1, Ordering::SeqCst);
+    let generation = bump_account_generation(state);
     clear_codex_caches(state);
     let _ = publish_account_vault(app, state);
     let _ = app.emit_to("widget", "account-switch-completed", outcome.clone());
     let _ = app.emit_to("account-switcher", "account-switch-completed", outcome.clone());
     let _ = refresh_tray_menu(app);
+    spawn_codex_live_refresh(app.clone(), generation);
     Ok(outcome)
 }
 
@@ -1009,14 +1191,16 @@ fn poll_account_login(
     match import {
         Ok(view) => {
             if let Some(profile_id) = task.replace_profile_id.as_deref() {
-                state.account_generation.fetch_add(1, Ordering::SeqCst);
+                state.credential_generation.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut cache) = state.account_quota_cache.lock() {
                     cache.remove(profile_id);
                 }
                 if view.active_profile_id.as_deref() == Some(profile_id) {
                     observe_login(&state.observed_login, login_revision());
+                    let generation = bump_account_generation(state.inner());
                     clear_codex_caches(state.inner());
                     let _ = app.emit_to("widget", "refresh-requested", "account-relogin");
+                    spawn_codex_live_refresh(app.clone(), generation);
                 }
             }
             let _ = app.emit_to("widget", "account-vault-changed", view.clone());
@@ -1628,8 +1812,14 @@ pub fn run() {
                 let values = load_persisted_snapshots_for_account(&snapshot_cache_path, &account_id);
                 (!values.is_empty()).then_some((account_id, values))
             });
-            let initial_antigravity_cache = load_persisted_antigravity_snapshot(&antigravity_cache_path)
-                .map(|snapshot| (Instant::now(), snapshot));
+            let initial_antigravity_login = antigravity::login_revision();
+            let initial_antigravity_fp = initial_antigravity_login.fingerprint();
+            let initial_antigravity_cache = load_persisted_antigravity_snapshot_for_revision(
+                &antigravity_cache_path,
+                Some(&initial_antigravity_fp),
+            )
+            .map(|snapshot| (Instant::now(), snapshot));
+            let (account_generation_tx, _) = tokio::sync::watch::channel(0u64);
             let accounts_root = data_dir.join("accounts");
             let account_login_root = accounts_root.join("login-tasks");
             let preferences = load_preferences(&preferences_path);
@@ -1659,8 +1849,13 @@ pub fn run() {
                 antigravity_cache: Mutex::new(initial_antigravity_cache),
                 antigravity_last_attempt: Mutex::new(None),
                 antigravity_cache_path,
+                antigravity_generation: Arc::new(AtomicU64::new(0)),
+                observed_antigravity_login: Mutex::new(initial_antigravity_login),
                 account_quota_cache: Mutex::new(HashMap::new()),
+                account_snapshot_cache: Mutex::new(HashMap::new()),
                 account_generation: AtomicU64::new(0),
+                account_generation_tx,
+                credential_generation: AtomicU64::new(0),
                 observed_login: Mutex::new(login_revision()),
                 token_usage_cache: Arc::clone(&token_usage_cache),
                 latest_conversation_usage: Arc::clone(&latest_conversation_usage),
@@ -1675,7 +1870,9 @@ pub fn run() {
                 let state = codex_prewarm_app.state::<AppState>();
                 let _guard = state.fetch_lock.lock().await;
                 let values = fetch_current_account_snapshots(state.inner()).await;
-                if values.iter().any(|item| item.status == "ok") {
+                if state.account_generation.load(Ordering::SeqCst) == 0
+                    && values.iter().any(|item| item.status == "ok")
+                {
                     let _ = codex_prewarm_app.emit_to("widget", "snapshots-updated", values);
                 }
             });
@@ -1687,20 +1884,41 @@ pub fn run() {
             let prewarm_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = prewarm_app.state::<AppState>();
-                let _ = refresh_antigravity_inner(&prewarm_app, state.inner(), false).await;
+                let _ = refresh_antigravity_inner(&prewarm_app, state.inner(), false, false).await;
+            });
+            let agy_watch_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let state = agy_watch_handle.state::<AppState>();
+                    let next = antigravity::login_revision();
+                    if !observe_login(&state.observed_antigravity_login, next) {
+                        continue;
+                    }
+                    state.antigravity_generation.fetch_add(1, Ordering::SeqCst);
+                    clear_antigravity_caches(state.inner());
+                    let _ = agy_watch_handle.emit_to("widget", "antigravity-account-changed", ());
+                    let refresh_app = agy_watch_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = refresh_app.state::<AppState>();
+                        let _ = refresh_antigravity_inner(&refresh_app, state.inner(), true, true).await;
+                    });
+                }
             });
             if codex::auth_path().is_some() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                         let state = handle.state::<AppState>();
                         let Ok(_guard) = state.account_switch_lock.try_lock() else { continue };
                         if !observe_login(&state.observed_login, login_revision()) { continue; }
-                        state.account_generation.fetch_add(1, Ordering::SeqCst);
+                        let generation = bump_account_generation(state.inner());
+                        state.credential_generation.fetch_add(1, Ordering::SeqCst);
                         clear_codex_caches(state.inner());
                         let _ = publish_account_vault(&handle, state.inner());
                         let _ = handle.emit_to("widget", "refresh-requested", "account-relogin");
+                        spawn_codex_live_refresh(handle.clone(), generation);
                     }
                 });
             }
@@ -2091,6 +2309,26 @@ mod account_quota_tests {
         let legacy_loaded = decode_persisted_snapshots(&legacy_raw, "legacy-account");
         assert_eq!(legacy_loaded.len(), 1);
         assert_eq!(legacy_loaded[0].status, "stale");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_v2_cache_rejects_mismatched_login_revision() {
+        let root = std::env::temp_dir().join(format!("agy-v2-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("antigravity-snapshot-cache.json");
+        let snapshot = successful_antigravity_snapshot();
+
+        persist_antigravity_snapshot_with_revision(&path, &snapshot, "rev-a").unwrap();
+        let matched = load_persisted_antigravity_snapshot_for_revision(&path, Some("rev-a")).unwrap();
+        assert_eq!(matched.status, "stale");
+        assert_eq!(matched.short_window.as_ref().unwrap().remaining_percent, 88.0);
+        assert!(load_persisted_antigravity_snapshot_for_revision(&path, Some("rev-b")).is_none());
+
+        let legacy_raw = serde_json::to_vec(&snapshot).unwrap();
+        let legacy_loaded = parse_persisted_antigravity_snapshot_for_revision(&legacy_raw, Some("rev-b")).unwrap();
+        assert_eq!(legacy_loaded.status, "stale");
 
         fs::remove_dir_all(root).unwrap();
     }

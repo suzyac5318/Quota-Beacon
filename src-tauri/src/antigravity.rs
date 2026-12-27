@@ -1,10 +1,13 @@
 use std::{
     io::{self, BufRead, BufReader, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(windows)]
@@ -24,6 +27,55 @@ const WEEKLY_WINDOW_SECONDS: u64 = 604_800;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AntigravityLoginRevision {
+    pub unified_session: Option<(SystemTime, u64)>,
+    pub oauth_token: Option<(SystemTime, u64)>,
+}
+
+fn format_file_revision(revision: Option<(SystemTime, u64)>) -> String {
+    match revision {
+        Some((modified, len)) => {
+            let nanos = modified
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            format!("{nanos}:{len}")
+        }
+        None => "none".into(),
+    }
+}
+
+impl AntigravityLoginRevision {
+    pub(crate) fn fingerprint(&self) -> String {
+        format!(
+            "u:{}|o:{}",
+            format_file_revision(self.unified_session),
+            format_file_revision(self.oauth_token)
+        )
+    }
+}
+
+fn file_revision(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+pub(crate) fn login_revision() -> AntigravityLoginRevision {
+    let Some(home) = dirs::home_dir() else {
+        return AntigravityLoginRevision::default();
+    };
+    AntigravityLoginRevision {
+        unified_session: file_revision(&home.join(".gemini").join("antigravity-unified-session")),
+        oauth_token: file_revision(
+            &home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token"),
+        ),
+    }
+}
 
 pub(crate) fn resolve_cli_path() -> Option<PathBuf> {
     if let Some(override_path) = std::env::var_os("AGY_CLI_PATH") {
@@ -393,17 +445,37 @@ fn reap_child_in_background(
 }
 
 pub(crate) fn fetch_snapshot_blocking() -> ProviderSnapshot {
-    fetch_snapshot_once()
+    fetch_snapshot_blocking_with_cancel(None).unwrap_or_else(|| {
+        ProviderSnapshot::failure_for(
+            PROVIDER_ID,
+            DISPLAY_NAME,
+            "unavailable",
+            "Antigravity quota is temporarily unavailable. It will retry automatically.",
+        )
+    })
 }
 
-fn fetch_snapshot_once() -> ProviderSnapshot {
+pub(crate) fn fetch_snapshot_blocking_with_cancel(
+    generation: Option<(&AtomicU64, u64)>,
+) -> Option<ProviderSnapshot> {
+    fetch_snapshot_once(generation)
+}
+
+fn fetch_snapshot_once(generation: Option<(&AtomicU64, u64)>) -> Option<ProviderSnapshot> {
+    let is_cancelled =
+        || generation.is_some_and(|(atom, expected)| atom.load(Ordering::SeqCst) != expected);
+
+    if is_cancelled() {
+        return None;
+    }
+
     let Some(binary) = resolve_cli_path() else {
-        return ProviderSnapshot::failure_for(
+        return Some(ProviderSnapshot::failure_for(
             PROVIDER_ID,
             DISPLAY_NAME,
             "unavailable",
             "Antigravity CLI (agy) is not installed.",
-        );
+        ));
     };
 
     let mut command = Command::new(&binary);
@@ -425,12 +497,12 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
-            return ProviderSnapshot::failure_for(
+            return Some(ProviderSnapshot::failure_for(
                 PROVIDER_ID,
                 DISPLAY_NAME,
                 "unavailable",
                 "Failed to launch Antigravity CLI (agy).",
-            );
+            ));
         }
     };
 
@@ -455,12 +527,22 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
     let mut timed_out = false;
 
     loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
         match rx.recv_timeout(Duration::from_millis(15)) {
             Ok(StdoutEvent::CompleteJson(json_text)) => {
+                if is_cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
                 let candidate = parse_usage_output(&json_text, "", true);
                 if candidate.status == "ok" || candidate.status == "signed_out" {
                     reap_child_in_background(child, stdout_handle, stderr_handle);
-                    return candidate;
+                    return Some(candidate);
                 }
                 early_stdout = Some(json_text);
             }
@@ -499,6 +581,11 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
         Some(status)
     } else {
         loop {
+            if is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
@@ -518,6 +605,10 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
         }
     };
 
+    if is_cancelled() {
+        return None;
+    }
+
     if let Some(handle) = stdout_handle {
         let _ = handle.join();
     }
@@ -526,17 +617,21 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
 
+    if is_cancelled() {
+        return None;
+    }
+
     let Some(status) = exit_status else {
-        return ProviderSnapshot::failure_for(
+        return Some(ProviderSnapshot::failure_for(
             PROVIDER_ID,
             DISPLAY_NAME,
             "unavailable",
             "Antigravity CLI timed out while reading quota.",
-        );
+        ));
     };
 
     let stdout = early_stdout.or(eof_stdout).unwrap_or_default();
-    parse_usage_output(&stdout, &stderr, status.success())
+    Some(parse_usage_output(&stdout, &stderr, status.success()))
 }
 
 #[cfg(test)]
@@ -753,5 +848,35 @@ mod tests {
         assert_eq!(early_stdout.as_deref(), Some(json.as_str()));
         assert_eq!(eof_stdout.as_deref(), Some(""));
         assert_eq!(early_stdout.or(eof_stdout).as_deref(), Some(json.as_str()));
+    }
+
+    #[test]
+    fn login_revision_fingerprint_changes_when_metadata_changes() {
+        let empty = AntigravityLoginRevision::default();
+        let t1 = UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = UNIX_EPOCH + Duration::from_secs(101);
+        let rev_a = AntigravityLoginRevision {
+            unified_session: Some((t1, 0)),
+            oauth_token: Some((t1, 643)),
+        };
+        let rev_b = AntigravityLoginRevision {
+            unified_session: Some((t2, 0)),
+            oauth_token: Some((t1, 643)),
+        };
+        let rev_c = AntigravityLoginRevision {
+            unified_session: Some((t1, 0)),
+            oauth_token: Some((t1, 644)),
+        };
+
+        assert_ne!(empty.fingerprint(), rev_a.fingerprint());
+        assert_ne!(rev_a.fingerprint(), rev_b.fingerprint());
+        assert_ne!(rev_a.fingerprint(), rev_c.fingerprint());
+        assert_eq!(rev_a.fingerprint(), rev_a.clone().fingerprint());
+    }
+
+    #[test]
+    fn fetch_snapshot_cancels_immediately_when_generation_changes() {
+        let generation = AtomicU64::new(2);
+        assert!(fetch_snapshot_blocking_with_cancel(Some((&generation, 1))).is_none());
     }
 }
