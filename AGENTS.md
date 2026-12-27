@@ -100,6 +100,7 @@ Quota Beacon 是基于 React、TypeScript、Vite、Tauri 2 和 Rust 的 Windows/
 - 替换本机运行程序前先备份上一版可执行文件。
 - 用户要求“修改后验收”“交付”或“安装”时，默认同时授权：备份当前安装 EXE、停止本项目旧进程、用本次已验证构建替换安装文件、重新启动并执行安装后运行检查；替换失败时优先恢复备份。若用户明确要求只改源码、不要安装或不要重启，则以该次限制为准。
 - 每次修改、替换或停止本机运行程序后，必须通过桌面外壳同步调用 `& explorer.exe "C:\Users\AC\AppData\Local\Quota Beacon Aggregate\quota-float.exe"` 并等待约 2 秒让桌面 Explorer 完成拉起（不得仅用临时 PowerShell 会话内 `Start-Process` 直接拉起 EXE 或无等待退出，否则会随命令会话结束被一并终止）；且必须在**另一条后续命令**中再次确认 `quota-float` 进程仍处于存活响应状态。
+- 本机 Rust/Tauri 构建缓存已全局重定向至 `E:\cargo-target`（通过 `C:\Users\AC\.cargo\config.toml` 与用户环境变量 `CARGO_TARGET_DIR`），工作区内的 `src-tauri\target` 为指向 `E:\cargo-target` 的 NTFS 目录联接（供 `scripts/package-portable.ps1` 等路径透明访问）。后续开发禁止删除或用普通目录覆盖 `src-tauri\target` 联接，也不要通过 `--target-dir` 或改配置将构建输出切回 C 盘；如需清缓存仅允许执行 `cargo clean`。
 - 临时截图、浏览器记录和构建缓存不得加入 Git。
 - 不提交 Codex 登录信息、access token、`.codex`、`.env*`、个人截图或原始额度响应。
 
