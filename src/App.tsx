@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProviderSwitcher } from "./components/ProviderSwitcher";
 import { QuotaCard } from "./components/QuotaCard";
 import { closeAccountSwitcher, getAccountVault, listenAccountEvents, openAccountSwitcher, updateAccountSwitcherTheme, type AccountVault, type AccountWindowTheme } from "./lib/accounts";
-import { closePalettePreview, fetchAntigravitySnapshot, fetchCachedAntigravitySnapshot, fetchCachedSnapshots, fetchConversationTokenUsage, fetchSnapshots, fetchTokenUsage, getPreferences, listenDesktopEvents, listenPalettePreview, openPalettePreview, setAlwaysOnTop, setWidgetClipProgress, setWidgetExpanded, startDragging, syncWidgetCssScale, updatePreferences } from "./lib/bridge";
+import { closePalettePreview, fetchAntigravitySnapshot, fetchCachedAntigravitySnapshot, fetchCachedSnapshots, fetchConversationTokenUsage, fetchSnapshots, fetchStartupBootstrap, fetchTokenUsage, getPreferences, listenDesktopEvents, listenPalettePreview, openPalettePreview, setAlwaysOnTop, setWidgetClipProgress, setWidgetExpanded, startDragging, syncWidgetCssScale, updatePreferences } from "./lib/bridge";
 import { clampPercent, getPrimaryQuota } from "./lib/format";
 import { copy, nextLanguage, normalizeLanguage } from "./lib/i18n";
 import { DEFAULT_PALETTE_COLORS, normalizePaletteColors } from "./lib/quotaTheme";
@@ -363,6 +363,11 @@ export default function App() {
     failures.current = 0;
     hasSuccessfulRefresh.current = false;
     setSnapshots([]);
+    void fetchCachedSnapshots().then((cached) => {
+      if (revision === accountRevision.current && cached.length > 0) {
+        setSnapshots((current) => current.length > 0 ? mergeSnapshots(cached, current) : cached);
+      }
+    }).catch(() => undefined);
     const previousRequest = refreshInFlight.current;
     if (previousRequest) {
       await previousRequest.catch(() => undefined);
@@ -377,8 +382,7 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    const cachedAntigravityPromise = fetchCachedAntigravitySnapshot().catch(() => null);
-    const loadPreferences = async () => {
+    const loadPreferencesFallback = async (cachedAntigravityPromise: Promise<ProviderSnapshot | null>) => {
       let lastError: unknown = null;
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
@@ -408,25 +412,60 @@ export default function App() {
       }
       if (!cancelled) console.warn("Unable to read settings; continuing with defaults.", lastError);
     };
-    void fetchCachedSnapshots().then((values) => {
-      if (!cancelled && accountRevision.current === 0 && values.length > 0) {
-        setSnapshots((current) => current.length > 0 ? mergeSnapshots(values, current) : values);
+
+    const hydrateStartup = async () => {
+      const bootstrap = await fetchStartupBootstrap().catch(() => null);
+      if (cancelled) return;
+      if (bootstrap) {
+        const normalized = {
+          ...DEFAULT_PREFS,
+          ...bootstrap.preferences,
+          language: normalizeLanguage(bootstrap.preferences.language),
+          paletteColors: normalizePaletteColors(bootstrap.preferences.paletteColors),
+        };
+        setPreferences(normalized);
+        if (normalized.pinnedProvider === "antigravity" || normalized.pinnedProvider === "codex") {
+          setSelectedProvider(normalized.pinnedProvider);
+        }
+        if (accountRevision.current === 0 && bootstrap.codexSnapshots.length > 0) {
+          setSnapshots((current) => current.length > 0 ? mergeSnapshots(bootstrap.codexSnapshots, current) : bootstrap.codexSnapshots);
+        }
+        if (bootstrap.antigravitySnapshot) {
+          const cachedAgy = bootstrap.antigravitySnapshot;
+          setAntigravitySnapshot((current) => current ? mergeSnapshots([cachedAgy], [current])[0] : cachedAgy);
+        }
+        if (bootstrap.conversationTokenUsage.conversationId !== null || bootstrap.conversationTokenUsage.totalTokens !== null) {
+          setConversationTokenUsage(bootstrap.conversationTokenUsage);
+        }
+        if (bootstrap.accountVault) {
+          setAccountVault(bootstrap.accountVault);
+        }
+        return;
       }
-    }).catch(() => undefined);
-    void cachedAntigravityPromise.then((value) => {
-      if (!cancelled && value) {
-        setAntigravitySnapshot((current) => current ? mergeSnapshots([value], [current])[0] : value);
-      }
-    });
-    void fetchConversationTokenUsage().then((value) => {
-      if (!cancelled && (value.conversationId !== null || value.totalTokens !== null)) {
-        setConversationTokenUsage(value);
-      }
-    }).catch(() => undefined);
+
+      const cachedAntigravityPromise = fetchCachedAntigravitySnapshot().catch(() => null);
+      void fetchCachedSnapshots().then((values) => {
+        if (!cancelled && accountRevision.current === 0 && values.length > 0) {
+          setSnapshots((current) => current.length > 0 ? mergeSnapshots(values, current) : values);
+        }
+      }).catch(() => undefined);
+      void cachedAntigravityPromise.then((value) => {
+        if (!cancelled && value) {
+          setAntigravitySnapshot((current) => current ? mergeSnapshots([value], [current])[0] : value);
+        }
+      });
+      void fetchConversationTokenUsage().then((value) => {
+        if (!cancelled && (value.conversationId !== null || value.totalTokens !== null)) {
+          setConversationTokenUsage(value);
+        }
+      }).catch(() => undefined);
+      void getAccountVault().then(setAccountVault).catch(() => undefined);
+      await loadPreferencesFallback(cachedAntigravityPromise);
+    };
+
+    void hydrateStartup();
     void refresh("manual");
     void refreshAntigravity("auto");
-    void getAccountVault().then(setAccountVault).catch(() => undefined);
-    void loadPreferences();
     return () => { cancelled = true; for (const timer of consumptionTimers.current.values()) window.clearTimeout(timer); consumptionTimers.current.clear(); };
   }, [refresh, refreshAntigravity]);
 

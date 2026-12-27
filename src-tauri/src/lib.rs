@@ -59,6 +59,8 @@ const ANTIGRAVITY_CACHE_TTL: Duration = Duration::from_secs(60);
 const ANTIGRAVITY_MANUAL_COOLDOWN: Duration = Duration::from_secs(15);
 const ANTIGRAVITY_FAILURE_COALESCE: Duration = Duration::from_secs(4);
 const SNAPSHOT_CACHE_SCHEMA_VERSION: u8 = 1;
+const SNAPSHOT_CACHE_SCHEMA_VERSION_V2: u8 = 2;
+const MAX_PERSISTED_SNAPSHOT_ACCOUNTS: usize = 16;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +68,23 @@ struct PersistedSnapshotCache {
     schema_version: u8,
     account_id: String,
     snapshots: Vec<ProviderSnapshot>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedSnapshotCacheV2 {
+    schema_version: u8,
+    accounts: HashMap<String, Vec<ProviderSnapshot>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartupBootstrap {
+    preferences: WidgetPreferences,
+    codex_snapshots: Vec<ProviderSnapshot>,
+    antigravity_snapshot: Option<ProviderSnapshot>,
+    conversation_token_usage: models::ConversationTokenUsage,
+    account_vault: Option<account_vault::AccountVaultView>,
 }
 
 fn snapshots_for_startup(values: &[ProviderSnapshot]) -> Vec<ProviderSnapshot> {
@@ -81,14 +100,40 @@ fn snapshots_for_startup(values: &[ProviderSnapshot]) -> Vec<ProviderSnapshot> {
         .collect()
 }
 
-fn decode_persisted_snapshots(raw: &[u8], account_id: &str) -> Vec<ProviderSnapshot> {
-    let Ok(cache) = serde_json::from_slice::<PersistedSnapshotCache>(raw) else {
-        return Vec::new();
-    };
-    if cache.schema_version != SNAPSHOT_CACHE_SCHEMA_VERSION || cache.account_id != account_id {
-        return Vec::new();
+fn decode_persisted_cache_map(raw: &[u8]) -> HashMap<String, Vec<ProviderSnapshot>> {
+    if let Ok(cache_v2) = serde_json::from_slice::<PersistedSnapshotCacheV2>(raw) {
+        if cache_v2.schema_version == SNAPSHOT_CACHE_SCHEMA_VERSION_V2 {
+            return cache_v2.accounts;
+        }
     }
-    snapshots_for_startup(&cache.snapshots)
+    if let Ok(cache_v1) = serde_json::from_slice::<PersistedSnapshotCache>(raw) {
+        if cache_v1.schema_version == SNAPSHOT_CACHE_SCHEMA_VERSION && !cache_v1.account_id.is_empty() {
+            let mut map = HashMap::new();
+            map.insert(cache_v1.account_id, cache_v1.snapshots);
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+fn decode_persisted_snapshots(raw: &[u8], account_id: &str) -> Vec<ProviderSnapshot> {
+    let map = decode_persisted_cache_map(raw);
+    map.get(account_id)
+        .map(|values| snapshots_for_startup(values))
+        .unwrap_or_default()
+}
+
+fn load_persisted_cache_map(path: &Path) -> HashMap<String, Vec<ProviderSnapshot>> {
+    let backup = path.with_extension("json.bak");
+    for candidate in [path, backup.as_path()] {
+        if let Ok(raw) = fs::read(candidate) {
+            let decoded = decode_persisted_cache_map(&raw);
+            if !decoded.is_empty() {
+                return decoded;
+            }
+        }
+    }
+    HashMap::new()
 }
 
 fn load_persisted_snapshots_for_account(path: &Path, account_id: &str) -> Vec<ProviderSnapshot> {
@@ -116,10 +161,28 @@ fn persist_successful_snapshots(path: &PathBuf, account_id: &str, values: &[Prov
     if successful.is_empty() {
         return Ok(());
     }
-    let cache = PersistedSnapshotCache {
-        schema_version: SNAPSHOT_CACHE_SCHEMA_VERSION,
-        account_id: account_id.to_owned(),
-        snapshots: successful,
+    let mut accounts = load_persisted_cache_map(path);
+    accounts.insert(account_id.to_owned(), successful);
+    while accounts.len() > MAX_PERSISTED_SNAPSHOT_ACCOUNTS {
+        let oldest_key = accounts
+            .iter()
+            .filter(|(key, _)| key.as_str() != account_id)
+            .min_by(|(_, a), (_, b)| {
+                let a_ts = a.iter().map(|item| item.updated_at.as_str()).max().unwrap_or("");
+                let b_ts = b.iter().map(|item| item.updated_at.as_str()).max().unwrap_or("");
+                a_ts.cmp(b_ts)
+            })
+            .map(|(key, _)| key.clone());
+        match oldest_key {
+            Some(key) => {
+                accounts.remove(&key);
+            }
+            None => break,
+        }
+    }
+    let cache = PersistedSnapshotCacheV2 {
+        schema_version: SNAPSHOT_CACHE_SCHEMA_VERSION_V2,
+        accounts,
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|_| "failed to create snapshot cache directory".to_string())?;
@@ -140,15 +203,6 @@ fn persist_successful_snapshots(path: &PathBuf, account_id: &str, values: &[Prov
         return Err(format!("failed to commit snapshot cache: {error}"));
     }
     Ok(())
-}
-
-fn clear_persisted_snapshots(state: &AppState) {
-    match fs::remove_file(&state.snapshot_cache_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("failed to clear snapshot cache: {error}"),
-    }
-    let _ = fs::remove_file(state.snapshot_cache_path.with_extension("json.bak"));
 }
 
 fn clear_codex_caches(state: &AppState) {
@@ -318,9 +372,8 @@ async fn refresh_snapshots(state: State<'_, AppState>) -> Result<Vec<ProviderSna
     Ok(fetch_snapshots_uncached(&state).await)
 }
 
-#[tauri::command]
-fn get_cached_snapshots(state: State<'_, AppState>) -> Vec<ProviderSnapshot> {
-    if let Some(values) = cached_snapshots(state.inner(), None, true) {
+fn get_cached_snapshots_inner(state: &AppState) -> Vec<ProviderSnapshot> {
+    if let Some(values) = cached_snapshots(state, None, true) {
         return values;
     }
     if let Some(account_id) = current_account_id() {
@@ -333,6 +386,11 @@ fn get_cached_snapshots(state: State<'_, AppState>) -> Vec<ProviderSnapshot> {
         }
     }
     load_persisted_snapshots(&state.snapshot_cache_path)
+}
+
+#[tauri::command]
+fn get_cached_snapshots(state: State<'_, AppState>) -> Vec<ProviderSnapshot> {
+    get_cached_snapshots_inner(state.inner())
 }
 
 fn parse_persisted_antigravity_snapshot(raw: &[u8]) -> Option<ProviderSnapshot> {
@@ -411,10 +469,42 @@ fn cached_antigravity_snapshot(state: &AppState, ttl: Option<Duration>, only_ok:
     Some(snapshot.clone())
 }
 
+fn get_cached_antigravity_snapshot_inner(state: &AppState) -> Option<ProviderSnapshot> {
+    cached_antigravity_snapshot(state, None, false)
+        .or_else(|| load_persisted_antigravity_snapshot(&state.antigravity_cache_path))
+}
+
 #[tauri::command]
 fn get_cached_antigravity_snapshot(state: State<'_, AppState>) -> Option<ProviderSnapshot> {
-    cached_antigravity_snapshot(state.inner(), None, false)
-        .or_else(|| load_persisted_antigravity_snapshot(&state.antigravity_cache_path))
+    get_cached_antigravity_snapshot_inner(state.inner())
+}
+
+#[tauri::command]
+fn get_startup_bootstrap(state: State<'_, AppState>) -> StartupBootstrap {
+    let preferences = state
+        .preferences
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_default();
+    let codex_snapshots = get_cached_snapshots_inner(state.inner());
+    let antigravity_snapshot = get_cached_antigravity_snapshot_inner(state.inner());
+    let conversation_token_usage = state
+        .latest_conversation_usage
+        .lock()
+        .map(|usage| usage.clone())
+        .unwrap_or_default();
+    let account_vault = state
+        .account_vault
+        .lock()
+        .ok()
+        .and_then(|vault| vault.view().ok());
+    StartupBootstrap {
+        preferences,
+        codex_snapshots,
+        antigravity_snapshot,
+        conversation_token_usage,
+        account_vault,
+    }
 }
 
 fn recent_antigravity_attempt(
@@ -746,7 +836,6 @@ async fn switch_account_internal(
     observe_login(&state.observed_login, login_revision());
     state.account_generation.fetch_add(1, Ordering::SeqCst);
     clear_codex_caches(state);
-    clear_persisted_snapshots(state);
     let _ = publish_account_vault(app, state);
     let _ = app.emit_to("widget", "account-switch-completed", outcome.clone());
     let _ = app.emit_to("account-switcher", "account-switch-completed", outcome.clone());
@@ -1547,6 +1636,8 @@ pub fn run() {
             let client = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(12))
+                .tcp_nodelay(true)
+                .pool_idle_timeout(Duration::from_secs(90))
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("QuotaFloat/0.1")
                 .build()
@@ -1648,6 +1739,7 @@ pub fn run() {
             get_cached_snapshots,
             get_antigravity_snapshot,
             get_cached_antigravity_snapshot,
+            get_startup_bootstrap,
             get_token_usage,
             get_conversation_token_usage,
             get_preferences,
@@ -1965,5 +2057,41 @@ mod account_quota_tests {
 
         let expired = (Instant::now() - ANTIGRAVITY_FAILURE_COALESCE, failed);
         assert!(recent_antigravity_attempt(Some(&expired), false).is_none());
+    }
+
+    #[test]
+    fn persists_multiple_accounts_without_evicting_other_accounts() {
+        let root = std::env::temp_dir().join(format!("quota-multi-cache-{}", uuid::Uuid::new_v4()));
+        let path = root.join("snapshot-cache.json");
+
+        let mut snap_a = successful_snapshot();
+        snap_a.short_window.as_mut().unwrap().remaining_percent = 74.0;
+        let mut snap_b = successful_snapshot();
+        snap_b.short_window.as_mut().unwrap().remaining_percent = 42.0;
+
+        persist_successful_snapshots(&path, "account-a", &[snap_a]).unwrap();
+        persist_successful_snapshots(&path, "account-b", &[snap_b]).unwrap();
+
+        let loaded_a = load_persisted_snapshots_for_account(&path, "account-a");
+        let loaded_b = load_persisted_snapshots_for_account(&path, "account-b");
+        assert_eq!(loaded_a.len(), 1);
+        assert_eq!(loaded_a[0].status, "stale");
+        assert_eq!(loaded_a[0].short_window.as_ref().unwrap().remaining_percent, 74.0);
+        assert_eq!(loaded_b.len(), 1);
+        assert_eq!(loaded_b[0].status, "stale");
+        assert_eq!(loaded_b[0].short_window.as_ref().unwrap().remaining_percent, 42.0);
+        assert!(load_persisted_snapshots_for_account(&path, "account-c").is_empty());
+
+        let legacy = PersistedSnapshotCache {
+            schema_version: SNAPSHOT_CACHE_SCHEMA_VERSION,
+            account_id: "legacy-account".into(),
+            snapshots: vec![successful_snapshot()],
+        };
+        let legacy_raw = serde_json::to_vec(&legacy).unwrap();
+        let legacy_loaded = decode_persisted_snapshots(&legacy_raw, "legacy-account");
+        assert_eq!(legacy_loaded.len(), 1);
+        assert_eq!(legacy_loaded[0].status, "stale");
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

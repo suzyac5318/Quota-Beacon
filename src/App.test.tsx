@@ -3,7 +3,7 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { fetchAntigravitySnapshot, fetchSnapshots, getPreferences, setWidgetClipProgress, setWidgetExpanded, updatePreferences } from "./lib/bridge";
+import { fetchAntigravitySnapshot, fetchCachedSnapshots, fetchSnapshots, fetchStartupBootstrap, getPreferences, setWidgetClipProgress, setWidgetExpanded, updatePreferences } from "./lib/bridge";
 import type { ProviderSnapshot, WidgetPreferences } from "./types";
 
 const preferences: WidgetPreferences = {
@@ -82,6 +82,7 @@ vi.mock("./lib/bridge", () => ({
   fetchCachedSnapshots: vi.fn(async () => []),
   fetchConversationTokenUsage: vi.fn(async () => ({ conversationId: null, totalTokens: null })),
   fetchSnapshots: vi.fn(),
+  fetchStartupBootstrap: vi.fn(async () => null),
   fetchTokenUsage: vi.fn(async () => ({
     inputTokens: 0,
     cachedInputTokens: 0,
@@ -487,6 +488,62 @@ describe("quota refresh coordination", () => {
     rafSpy.mockRestore();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
     Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight });
+    view.unmount();
+  });
+
+  it("hydrates startup state in a single bootstrap call without flashing loading card", async () => {
+    const cachedAgy: ProviderSnapshot = { ...antigravitySnapshot, status: "stale", message: "Updating latest quota." };
+    const cachedCodex: ProviderSnapshot = { ...snapshot, status: "stale", message: "Updating latest quota." };
+    vi.mocked(fetchStartupBootstrap).mockResolvedValueOnce({
+      preferences: { ...preferences, pinnedProvider: "antigravity" },
+      codexSnapshots: [cachedCodex],
+      antigravitySnapshot: cachedAgy,
+      conversationTokenUsage: { conversationId: "boot-thread", totalTokens: 888 },
+      accountVault: { profiles: [], activeProfileId: null, hasCurrentLogin: true, currentLoginSaved: false },
+    });
+    vi.mocked(fetchSnapshots).mockReturnValueOnce(new Promise<ProviderSnapshot[]>(() => {}));
+    vi.mocked(fetchAntigravitySnapshot).mockReturnValueOnce(new Promise<ProviderSnapshot>(() => {}));
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("75"));
+    expect(view.container.querySelector(".quota-card--stale")).not.toBeNull();
+    expect(view.container.querySelector(".loading-card")).toBeNull();
+    expect(getPreferences).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("shows the target account's persisted cache immediately after an account switch", async () => {
+    let resolveNext!: (value: ProviderSnapshot[]) => void;
+    const cachedNext: ProviderSnapshot = {
+      ...snapshot,
+      shortWindow: { ...snapshot.shortWindow!, remainingPercent: 63 },
+      status: "stale",
+      message: "Updating latest quota.",
+    };
+    const liveNext: ProviderSnapshot = {
+      ...snapshot,
+      shortWindow: { ...snapshot.shortWindow!, remainingPercent: 65 },
+      status: "ok",
+    };
+    vi.mocked(fetchSnapshots)
+      .mockResolvedValueOnce([snapshot])
+      .mockReturnValueOnce(new Promise<ProviderSnapshot[]>((resolve) => { resolveNext = resolve; }));
+    vi.mocked(fetchCachedSnapshots)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([cachedNext]);
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getAllByText("74")).toHaveLength(2));
+    await waitFor(() => expect(accountHarness.handlers).not.toBeNull());
+
+    act(() => accountHarness.handlers?.onSwitched?.());
+    await waitFor(() => expect(view.getAllByText("63")).toHaveLength(2));
+    expect(view.queryByText("74")).toBeNull();
+    expect(view.container.querySelector(".quota-card--stale")).not.toBeNull();
+
+    await act(async () => resolveNext([liveNext]));
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("65"));
+    expect(view.container.querySelector(".quota-card--ok")).not.toBeNull();
     view.unmount();
   });
 });

@@ -305,13 +305,32 @@ fn resolve_command_cwd() -> Option<PathBuf> {
 
 fn try_parse_complete_json(text: &str) -> Option<&str> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('{') {
+    if trimmed.is_empty() || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return None;
     }
     if serde_json::from_str::<Value>(trimmed).is_ok() {
         Some(trimmed)
     } else {
         None
+    }
+}
+
+fn drain_stdout_events(
+    rx: &mpsc::Receiver<StdoutEvent>,
+    early_stdout: &mut Option<String>,
+    eof_stdout: &mut Option<String>,
+) {
+    for event in rx.try_iter() {
+        match event {
+            StdoutEvent::CompleteJson(json_text) => {
+                *early_stdout = Some(json_text);
+            }
+            StdoutEvent::Eof(text) => {
+                if !text.trim().is_empty() || eof_stdout.is_none() {
+                    *eof_stdout = Some(text);
+                }
+            }
+        }
     }
 }
 
@@ -436,7 +455,7 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
     let mut timed_out = false;
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(40)) {
+        match rx.recv_timeout(Duration::from_millis(15)) {
             Ok(StdoutEvent::CompleteJson(json_text)) => {
                 let candidate = parse_usage_output(&json_text, "", true);
                 if candidate.status == "ok" || candidate.status == "signed_out" {
@@ -488,7 +507,7 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
                         let _ = child.wait();
                         break None;
                     }
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(15));
                 }
                 Err(_) => {
                     let _ = child.kill();
@@ -502,6 +521,7 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
     if let Some(handle) = stdout_handle {
         let _ = handle.join();
     }
+    drain_stdout_events(&rx, &mut early_stdout, &mut eof_stdout);
     let stderr = stderr_handle
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
@@ -515,7 +535,7 @@ fn fetch_snapshot_once() -> ProviderSnapshot {
         );
     };
 
-    let stdout = eof_stdout.or(early_stdout).unwrap_or_default();
+    let stdout = early_stdout.or(eof_stdout).unwrap_or_default();
     parse_usage_output(&stdout, &stderr, status.success())
 }
 
@@ -717,5 +737,21 @@ mod tests {
 
         let _ = release_tx.send(());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn drain_stdout_events_recovers_complete_json_queued_after_loop_break() {
+        let (tx, rx) = mpsc::channel();
+        let json = "{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[]}}}".to_string();
+        tx.send(StdoutEvent::CompleteJson(json.clone())).unwrap();
+        tx.send(StdoutEvent::Eof(String::new())).unwrap();
+
+        let mut early_stdout = None;
+        let mut eof_stdout = None;
+        drain_stdout_events(&rx, &mut early_stdout, &mut eof_stdout);
+
+        assert_eq!(early_stdout.as_deref(), Some(json.as_str()));
+        assert_eq!(eof_stdout.as_deref(), Some(""));
+        assert_eq!(early_stdout.or(eof_stdout).as_deref(), Some(json.as_str()));
     }
 }

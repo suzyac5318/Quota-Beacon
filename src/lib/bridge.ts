@@ -1,5 +1,14 @@
+import type { AccountVault } from "./accounts";
 import type { ConversationTokenUsage, ProviderSnapshot, TokenUsageSummary, WidgetPreferences } from "../types";
 import { DEFAULT_PALETTE_COLORS } from "./quotaTheme";
+
+export interface StartupBootstrap {
+  preferences: WidgetPreferences;
+  codexSnapshots: ProviderSnapshot[];
+  antigravitySnapshot: ProviderSnapshot | null;
+  conversationTokenUsage: ConversationTokenUsage;
+  accountVault: AccountVault | null;
+}
 
 const defaultPreferences: WidgetPreferences = { locked: false, alwaysOnTop: true, pinnedProvider: null, autoRotateSeconds: 12, language: "zh-CN", paletteColors: [...DEFAULT_PALETTE_COLORS] };
 
@@ -140,9 +149,31 @@ function getWindowApi() {
   return windowApiPromise;
 }
 
+let startupBootstrapPromise: Promise<StartupBootstrap | null> | null = null;
+
+async function loadStartupBootstrap(): Promise<StartupBootstrap | null> {
+  try {
+    const { invoke } = await getCoreApi();
+    return await invoke<StartupBootstrap>("get_startup_bootstrap");
+  } catch {
+    return null;
+  }
+}
+
 if (typeof window !== "undefined" && isTauri()) {
   void getCoreApi();
   void getWindowApi();
+  startupBootstrapPromise = loadStartupBootstrap();
+}
+
+export async function fetchStartupBootstrap(): Promise<StartupBootstrap | null> {
+  if (!isTauri()) return null;
+  if (startupBootstrapPromise) {
+    const pending = startupBootstrapPromise;
+    startupBootstrapPromise = null;
+    return pending;
+  }
+  return loadStartupBootstrap();
 }
 
 export async function fetchSnapshots(force = false): Promise<ProviderSnapshot[]> {
