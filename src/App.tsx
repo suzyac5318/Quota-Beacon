@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProviderSwitcher } from "./components/ProviderSwitcher";
 import { QuotaCard } from "./components/QuotaCard";
 import { closeAccountSwitcher, getAccountVault, listenAccountEvents, openAccountSwitcher, updateAccountSwitcherTheme, type AccountVault, type AccountWindowTheme } from "./lib/accounts";
-import { closePalettePreview, fetchAntigravitySnapshot, fetchCachedAntigravitySnapshot, fetchCachedSnapshots, fetchConversationTokenUsage, fetchSnapshots, fetchTokenUsage, getPreferences, listenDesktopEvents, listenPalettePreview, openPalettePreview, setAlwaysOnTop, setWidgetClip, setWidgetExpanded, startDragging, syncWidgetCssScale, updatePreferences } from "./lib/bridge";
+import { closePalettePreview, fetchAntigravitySnapshot, fetchCachedAntigravitySnapshot, fetchCachedSnapshots, fetchConversationTokenUsage, fetchSnapshots, fetchTokenUsage, getPreferences, listenDesktopEvents, listenPalettePreview, openPalettePreview, setAlwaysOnTop, setWidgetClipProgress, setWidgetExpanded, startDragging, syncWidgetCssScale, updatePreferences } from "./lib/bridge";
 import { clampPercent, getPrimaryQuota } from "./lib/format";
 import { copy, nextLanguage, normalizeLanguage } from "./lib/i18n";
 import { DEFAULT_PALETTE_COLORS, normalizePaletteColors } from "./lib/quotaTheme";
 import { nextRefreshSchedule } from "./lib/refreshPolicy";
 import { mergeSnapshots } from "./lib/snapshots";
+import { createExpandProgressFilter, EXPAND_COMMIT_LAG_FRAMES, measureCardExpandProgress } from "./lib/widgetClipSync";
 import type { ConversationTokenUsage, ProviderId, ProviderSnapshot, TokenUsageStatus, TokenUsageSummary, WidgetPreferences } from "./types";
 
 const DEFAULT_PREFS: WidgetPreferences = { locked: false, alwaysOnTop: true, pinnedProvider: null, autoRotateSeconds: 12, language: "zh-CN", paletteColors: [...DEFAULT_PALETTE_COLORS] };
@@ -17,7 +18,9 @@ const ANTIGRAVITY_FAILURE_DELAYS_MS = [5_000, 15_000, 30_000] as const;
 const TOKEN_USAGE_REFRESH_INTERVAL_MS = 60_000;
 const HOVER_LIFT_MS = 36;
 const COLLAPSE_DELAY_MS = 120;
-const COLLAPSE_MORPH_MS = 280;
+const CLIP_SYNC_EPSILON = 0.002;
+const EXPAND_CLIP_TRACK_TIMEOUT_MS = 900;
+const COLLAPSE_CLIP_TRACK_TIMEOUT_MS = 380;
 type RefreshMode = "auto" | "manual" | "after-switch";
 
 function reportOperationError(message: string, error?: unknown) {
@@ -57,6 +60,11 @@ export default function App() {
   const paletteOpening = useRef(false);
   const paletteClosing = useRef(false);
   const hoveredRef = useRef(false);
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
+  const clipProgressRef = useRef(compact ? 0 : 1);
+  const clipSyncFrame = useRef<number | null>(null);
+  const clipSyncGeneration = useRef(0);
   const expandSequence = useRef(0);
   const expandFrame = useRef<number | null>(null);
   const hoverExpandTimer = useRef<number | null>(null);
@@ -65,8 +73,93 @@ export default function App() {
   const language = normalizeLanguage(preferences.language);
   const t = copy[language];
 
+  const emitWidgetClipProgress = useCallback((progress: number, force = false) => {
+    const clamped = Math.max(0, Math.min(1, progress));
+    if (
+      force
+      || Math.abs(clamped - clipProgressRef.current) >= CLIP_SYNC_EPSILON
+      || ((clamped === 0 || clamped === 1) && clipProgressRef.current !== clamped)
+    ) {
+      clipProgressRef.current = clamped;
+      void setWidgetClipProgress(clamped).catch((error) => {
+        reportOperationError("Widget clip progress sync failed.", error);
+      });
+    }
+  }, []);
+
+  const stopWidgetClipSync = useCallback(() => {
+    clipSyncGeneration.current += 1;
+    if (clipSyncFrame.current !== null) {
+      window.cancelAnimationFrame(clipSyncFrame.current);
+      clipSyncFrame.current = null;
+    }
+  }, []);
+
+  const startWidgetClipSync = useCallback((targetExpanded: boolean, onSettled?: () => void) => {
+    stopWidgetClipSync();
+    const generation = clipSyncGeneration.current;
+    const startedAt = performance.now();
+    const filter = targetExpanded ? createExpandProgressFilter(EXPAND_COMMIT_LAG_FRAMES) : null;
+
+    const step = () => {
+      if (clipSyncGeneration.current !== generation) return;
+      const card = document.querySelector<HTMLElement>("main.quota-card, main.loading-card");
+      const rect = card?.getBoundingClientRect();
+      const measured = rect
+        ? measureCardExpandProgress(rect.width, rect.height, window.innerWidth, window.innerHeight)
+        : null;
+      const elapsed = performance.now() - startedAt;
+
+      if (targetExpanded) {
+        if (measured !== null) {
+          if (clipProgressRef.current > measured) {
+            emitWidgetClipProgress(measured);
+          }
+          const filtered = filter!.push(measured);
+          if (filtered !== null) {
+            emitWidgetClipProgress(filtered, filtered === 1);
+          }
+          if (filter!.isSettled()) {
+            emitWidgetClipProgress(1, true);
+            clipSyncFrame.current = null;
+            onSettled?.();
+            return;
+          }
+        }
+        if (elapsed >= EXPAND_CLIP_TRACK_TIMEOUT_MS) {
+          emitWidgetClipProgress(1, true);
+          clipSyncFrame.current = null;
+          onSettled?.();
+          return;
+        }
+        clipSyncFrame.current = window.requestAnimationFrame(step);
+        return;
+      }
+
+      if (measured !== null) {
+        emitWidgetClipProgress(measured, measured <= CLIP_SYNC_EPSILON);
+        if (measured <= CLIP_SYNC_EPSILON) {
+          emitWidgetClipProgress(0, true);
+          clipSyncFrame.current = null;
+          onSettled?.();
+          return;
+        }
+      }
+      if (elapsed >= COLLAPSE_CLIP_TRACK_TIMEOUT_MS) {
+        emitWidgetClipProgress(0, true);
+        clipSyncFrame.current = null;
+        onSettled?.();
+        return;
+      }
+      clipSyncFrame.current = window.requestAnimationFrame(step);
+    };
+
+    clipSyncFrame.current = window.requestAnimationFrame(step);
+  }, [emitWidgetClipProgress, stopWidgetClipSync]);
+
   const clearWidgetMotionTimers = useCallback(() => {
     expandSequence.current += 1;
+    stopWidgetClipSync();
     for (const timer of [hoverExpandTimer, collapseDelayTimer, collapseResizeTimer]) {
       if (timer.current !== null) window.clearTimeout(timer.current);
       timer.current = null;
@@ -75,7 +168,11 @@ export default function App() {
       window.cancelAnimationFrame(expandFrame.current);
       expandFrame.current = null;
     }
-  }, []);
+  }, [stopWidgetClipSync]);
+
+  useEffect(() => {
+    emitWidgetClipProgress(compactRef.current ? 0 : 1, true);
+  }, [emitWidgetClipProgress]);
 
   useEffect(() => {
     let frame = 0;
@@ -101,15 +198,24 @@ export default function App() {
     collapseDelayTimer.current = window.setTimeout(() => {
       collapseDelayTimer.current = null;
       if (hoveredRef.current || paletteActive.current || accountActive.current) return;
-      void setWidgetClip(false);
+      compactRef.current = true;
       setCompact(true);
-      collapseResizeTimer.current = window.setTimeout(() => {
-        collapseResizeTimer.current = null;
-        if (hoveredRef.current || paletteActive.current || accountActive.current) return;
+      let resized = false;
+      const finishCollapseResize = () => {
+        if (resized || hoveredRef.current || paletteActive.current || accountActive.current) return;
+        resized = true;
+        if (collapseResizeTimer.current !== null) {
+          window.clearTimeout(collapseResizeTimer.current);
+          collapseResizeTimer.current = null;
+        }
+        emitWidgetClipProgress(0, true);
         void setWidgetExpanded(false).catch((error) => reportOperationError("Widget collapse failed.", error));
-      }, COLLAPSE_MORPH_MS);
+      };
+      startWidgetClipSync(false, finishCollapseResize);
+      if (collapseResizeTimer.current !== null) window.clearTimeout(collapseResizeTimer.current);
+      collapseResizeTimer.current = window.setTimeout(finishCollapseResize, COLLAPSE_CLIP_TRACK_TIMEOUT_MS);
     }, withHoverDelay ? COLLAPSE_DELAY_MS : 0);
-  }, []);
+  }, [emitWidgetClipProgress, startWidgetClipSync]);
 
   const applyCodexSnapshots = useCallback((values: ProviderSnapshot[]) => {
     const hasFailure = values.some((item) => item.status !== "ok");
@@ -519,6 +625,12 @@ export default function App() {
     setHovered(value);
     if (value) {
       clearWidgetMotionTimers();
+      if (!compactRef.current && window.innerWidth > 120 && window.innerHeight > 120) {
+        if (clipProgressRef.current < 1) {
+          startWidgetClipSync(true);
+        }
+        return;
+      }
       const sequence = expandSequence.current;
       const expandReady = setWidgetExpanded(true).catch((error) => {
         reportOperationError("Widget expand failed.", error);
@@ -538,8 +650,9 @@ export default function App() {
           if (expandSequence.current !== sequence || (!hoveredRef.current && !paletteActive.current)) {
             return;
           }
-          void setWidgetClip(true);
+          compactRef.current = false;
           setCompact(false);
+          startWidgetClipSync(true);
         });
       });
       return;
@@ -554,7 +667,7 @@ export default function App() {
       expandFrame.current = null;
     }
     scheduleCollapse(true);
-  }, [clearWidgetMotionTimers, scheduleCollapse]);
+  }, [clearWidgetMotionTimers, scheduleCollapse, startWidgetClipSync]);
 
   const handlePalettePreview = useCallback(() => {
     const requestClose = () => {
@@ -576,9 +689,13 @@ export default function App() {
     paletteClosing.current = false;
     clearWidgetMotionTimers();
     setPalettePercent(initial);
-    void setWidgetClip(true);
+    compactRef.current = false;
     setCompact(false);
-    void setWidgetExpanded(true);
+    void setWidgetExpanded(true).then(() => {
+      if (paletteActive.current) {
+        startWidgetClipSync(true);
+      }
+    });
     void openPalettePreview(initial).then(() => {
       paletteOpening.current = false;
       if (paletteClosing.current) requestClose();
@@ -589,7 +706,7 @@ export default function App() {
       setPalettePercent(null);
       reportOperationError("Unable to open color preview.", error);
     });
-  }, [clearWidgetMotionTimers, current]);
+  }, [clearWidgetMotionTimers, current, startWidgetClipSync]);
 
   const handleAccount = useCallback(() => {
     const requestClose = () => {
@@ -608,9 +725,13 @@ export default function App() {
     accountOpening.current = true;
     accountClosing.current = false;
     clearWidgetMotionTimers();
-    void setWidgetClip(true);
+    compactRef.current = false;
     setCompact(false);
-    void setWidgetExpanded(true);
+    void setWidgetExpanded(true).then(() => {
+      if (accountActive.current) {
+        startWidgetClipSync(true);
+      }
+    });
     void openAccountSwitcher(accountWindowTheme).then((vault) => {
       accountOpening.current = false;
       setAccountVault(vault);
@@ -621,7 +742,7 @@ export default function App() {
       accountClosing.current = false;
       reportOperationError("Unable to open account manager.", error);
     });
-  }, [accountWindowTheme, clearWidgetMotionTimers]);
+  }, [accountWindowTheme, clearWidgetMotionTimers, startWidgetClipSync]);
 
   const accountAlias = accountVault?.profiles.find((profile) => profile.isActive)?.alias;
   if (!displayed) {

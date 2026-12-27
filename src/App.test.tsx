@@ -3,7 +3,7 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { fetchAntigravitySnapshot, fetchSnapshots, getPreferences, setWidgetClip, setWidgetExpanded, updatePreferences } from "./lib/bridge";
+import { fetchAntigravitySnapshot, fetchSnapshots, getPreferences, setWidgetClipProgress, setWidgetExpanded, updatePreferences } from "./lib/bridge";
 import type { ProviderSnapshot, WidgetPreferences } from "./types";
 
 const preferences: WidgetPreferences = {
@@ -104,6 +104,7 @@ vi.mock("./lib/bridge", () => ({
   openPalettePreview: vi.fn(async () => {}),
   setAlwaysOnTop: vi.fn(async () => preferences),
   setWidgetClip: vi.fn(async () => {}),
+  setWidgetClipProgress: vi.fn(async () => {}),
   setWidgetExpanded: vi.fn(async () => {}),
   startDragging: vi.fn(async () => {}),
   syncWidgetCssScale: vi.fn(async () => {}),
@@ -398,23 +399,52 @@ describe("quota refresh coordination", () => {
     const view = render(<App />);
     await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("74"));
     const card = view.container.querySelector("main")!;
+    let currentCardSize = 80;
+    const rectSpy = vi.spyOn(card, "getBoundingClientRect").mockImplementation(() => ({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: currentCardSize,
+      bottom: currentCardSize,
+      width: currentCardSize,
+      height: currentCardSize,
+      toJSON: () => ({}),
+    }));
     expect(card.classList.contains("quota-card--compact")).toBe(true);
 
     fireEvent.mouseEnter(card);
     await new Promise((resolve) => window.setTimeout(resolve, 60));
 
     expect(setWidgetExpanded).toHaveBeenCalledWith(true);
-    expect(setWidgetClip).not.toHaveBeenCalledWith(true);
+    expect(vi.mocked(setWidgetClipProgress).mock.calls.every(([progress]) => progress === 0)).toBe(true);
     expect(card.classList.contains("quota-card--compact")).toBe(true);
 
+    vi.mocked(setWidgetClipProgress).mockClear();
     await act(async () => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 320 });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 320 });
       resolveExpand();
-      await new Promise((resolve) => window.setTimeout(resolve, 20));
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
     });
 
-    expect(setWidgetClip).toHaveBeenCalledWith(true);
     expect(card.classList.contains("quota-card--compact")).toBe(false);
+    expect(vi.mocked(setWidgetClipProgress).mock.calls.every(([progress]) => progress === 0)).toBe(true);
 
+    const sequence = [140, 200, 260, 320, 320, 320];
+    for (const size of sequence) {
+      currentCardSize = size;
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 10));
+      });
+    }
+
+    await waitFor(() => expect(setWidgetClipProgress).toHaveBeenCalledWith(1));
+    const progressed = vi.mocked(setWidgetClipProgress).mock.calls.map(([progress]) => progress);
+    expect(progressed.some((progress) => progress > 0 && progress < 1)).toBe(true);
+    expect(progressed[progressed.length - 1]).toBe(1);
+
+    rectSpy.mockRestore();
     rafSpy.mockRestore();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
     Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight });
@@ -445,11 +475,13 @@ describe("quota refresh coordination", () => {
     fireEvent.mouseLeave(card);
 
     await act(async () => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 320 });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 320 });
       resolveExpand();
       await new Promise((resolve) => window.setTimeout(resolve, 20));
     });
 
-    expect(setWidgetClip).not.toHaveBeenCalledWith(true);
+    expect(vi.mocked(setWidgetClipProgress).mock.calls.every(([progress]) => progress === 0)).toBe(true);
     expect(card.classList.contains("quota-card--compact")).toBe(true);
 
     rafSpy.mockRestore();

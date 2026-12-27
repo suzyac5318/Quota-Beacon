@@ -125,6 +125,8 @@ static CLIP_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "windows")]
 static CLIP_PROGRESS: AtomicI32 = AtomicI32::new(0);
 #[cfg(target_os = "windows")]
+static CLIP_PROGRESS_SET: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
 static WIDGET_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static PALETTE_MATERIAL_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -753,19 +755,75 @@ pub fn sync_window_material_for(app: &AppHandle, label: &str) {
 }
 
 #[cfg(target_os = "windows")]
-pub fn set_widget_css_scale(app: &AppHandle, scale: f32) {
+fn normalize_clip_progress(progress: f32) -> i32 {
+    if !progress.is_finite() {
+        return 0;
+    }
+    (progress.clamp(0.0, 1.0) * 1000.0).round() as i32
+}
+
+#[cfg(target_os = "windows")]
+fn is_plausible_css_scale(scale: f32, native_scale: f32) -> bool {
     if !scale.is_finite() || !(0.5..=5.0).contains(&scale) {
+        return false;
+    }
+    if native_scale.is_finite() && native_scale > 0.0 {
+        return scale >= native_scale * 0.5 && scale <= native_scale * 1.5;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_widget_css_scale(app: &AppHandle, scale: f32) {
+    let native_scale = app
+        .get_webview_window("widget")
+        .and_then(|window| window.scale_factor().ok())
+        .unwrap_or(0.0) as f32;
+    if !is_plausible_css_scale(scale, native_scale) {
         return;
     }
     WEBVIEW_SCALE_BITS.store(scale.to_bits(), Ordering::SeqCst);
     if !WEBVIEW_SCALE_VERIFIED.swap(true, Ordering::SeqCst) {
-        let native_scale = app
-            .get_webview_window("widget")
-            .and_then(|window| window.scale_factor().ok())
-            .unwrap_or(1.0);
-        eprintln!("webview pixel scale synchronized: css {scale:.4}, native {native_scale:.4}");
+        let reported_native_scale = if native_scale > 0.0 {
+            native_scale
+        } else {
+            1.0
+        };
+        eprintln!(
+            "webview pixel scale synchronized: css {scale:.4}, native {reported_native_scale:.4}"
+        );
     }
     sync_window_material(app);
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_widget_clip_progress(app: &AppHandle, progress: f32) {
+    CLIP_GENERATION.fetch_add(1, Ordering::SeqCst);
+    CLIP_PROGRESS_SET.store(true, Ordering::SeqCst);
+    let quantized = normalize_clip_progress(progress);
+    CLIP_PROGRESS.store(quantized, Ordering::SeqCst);
+    let Some(window) = app.get_webview_window("widget") else {
+        return;
+    };
+    if quantized == 0 || quantized == 1000 {
+        let sync_app = app.clone();
+        let _ = window.run_on_main_thread(move || {
+            sync_window_material_for(&sync_app, "widget");
+            WIDGET_SYNC_PENDING.store(false, Ordering::SeqCst);
+        });
+    } else if WIDGET_SYNC_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let sync_app = app.clone();
+        let dispatched = window.run_on_main_thread(move || {
+            sync_window_material_for(&sync_app, "widget");
+            WIDGET_SYNC_PENDING.store(false, Ordering::SeqCst);
+        });
+        if dispatched.is_err() {
+            WIDGET_SYNC_PENDING.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -968,12 +1026,14 @@ pub fn apply_window_materials(app: &AppHandle) {
         eprintln!("light blur skipped: widget window missing");
         return;
     };
-    let widget_scale = active_window_scale(app, "widget");
-    let expanded = widget
-        .outer_size()
-        .map(|size| size.width as f64 / widget_scale as f64 > 120.0)
-        .unwrap_or(false);
-    CLIP_PROGRESS.store(if expanded { 1000 } else { 0 }, Ordering::SeqCst);
+    if !CLIP_PROGRESS_SET.load(Ordering::SeqCst) {
+        let widget_scale = active_window_scale(app, "widget");
+        let expanded = widget
+            .outer_size()
+            .map(|size| size.width as f64 / widget_scale as f64 > 120.0)
+            .unwrap_or(false);
+        CLIP_PROGRESS.store(if expanded { 1000 } else { 0 }, Ordering::SeqCst);
+    }
     let slot = BLUR_WINDOWS.get_or_init(|| Mutex::new(Vec::new()));
     let Ok(mut slot) = slot.lock() else {
         return;
@@ -1159,6 +1219,24 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn plausible_css_scale_rejects_transient_resize_mismatch() {
+        assert!(is_plausible_css_scale(1.6, 1.5));
+        assert!(is_plausible_css_scale(1.75, 1.6));
+        assert!(!is_plausible_css_scale(3.2, 1.0));
+        assert!(!is_plausible_css_scale(4.8, 1.5));
+        assert!(!is_plausible_css_scale(0.3125, 1.0));
+        assert!(!is_plausible_css_scale(f32::NAN, 1.5));
+    }
+
+    #[test]
+    fn clip_progress_normalizes_and_clamps_to_unit_interval() {
+        assert_eq!(normalize_clip_progress(-0.2), 0);
+        assert_eq!(normalize_clip_progress(0.5), 500);
+        assert_eq!(normalize_clip_progress(1.2), 1000);
+        assert_eq!(normalize_clip_progress(f32::NAN), 0);
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1172,6 +1250,9 @@ pub fn sync_window_material_for(_app: &AppHandle, _label: &str) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_widget_css_scale(_app: &AppHandle, _scale: f32) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_widget_clip_progress(_app: &AppHandle, _progress: f32) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn hide_window_material() {}

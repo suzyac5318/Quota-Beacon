@@ -69,6 +69,62 @@ export const isTauri = () => "__TAURI_INTERNALS__" in window;
 let coreApiPromise: Promise<typeof import("@tauri-apps/api/core")> | null = null;
 let windowApiPromise: Promise<typeof import("@tauri-apps/api/window")> | null = null;
 let lastSyncedWidgetCssScale: number | null = null;
+let widgetExpandGeneration = 0;
+const EXPAND_VIEWPORT_READY_TIMEOUT_MS = 180;
+
+function waitForExpandedViewport(generation: number): Promise<void> {
+  if (typeof window === "undefined") return Promise.resolve();
+  const isExpandedViewport = () => window.innerWidth > 120 && window.innerHeight > 120;
+
+  return new Promise<void>((resolve) => {
+    let finished = false;
+    let frameId: number | null = null;
+    let settleFrameId: number | null = null;
+    let timeoutId: number | null = null;
+
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener("resize", check);
+      window.visualViewport?.removeEventListener("resize", check);
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+      if (settleFrameId !== null) window.cancelAnimationFrame(settleFrameId);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      resolve();
+    };
+
+    const scheduleSettleFrame = () => {
+      if (settleFrameId !== null || finished) return;
+      settleFrameId = window.requestAnimationFrame(() => {
+        settleFrameId = null;
+        cleanup();
+      });
+    };
+
+    const check = () => {
+      if (finished) return;
+      if (generation !== widgetExpandGeneration) {
+        cleanup();
+        return;
+      }
+      if (isExpandedViewport()) {
+        scheduleSettleFrame();
+        return;
+      }
+      if (frameId === null) {
+        frameId = window.requestAnimationFrame(() => {
+          frameId = null;
+          check();
+        });
+      }
+    };
+
+    window.addEventListener("resize", check);
+    window.visualViewport?.addEventListener("resize", check);
+    timeoutId = window.setTimeout(cleanup, EXPAND_VIEWPORT_READY_TIMEOUT_MS);
+    check();
+  });
+}
 
 function getCoreApi() {
   if (!coreApiPromise) {
@@ -157,9 +213,13 @@ export async function startDragging(): Promise<void> {
 
 export async function setWidgetExpanded(expanded: boolean): Promise<void> {
   if (!isTauri()) return;
+  const generation = ++widgetExpandGeneration;
   const { getCurrentWindow, LogicalSize } = await getWindowApi();
   const size = expanded ? new LogicalSize(320, 320) : new LogicalSize(100, 100);
   await getCurrentWindow().setSize(size);
+  if (expanded) {
+    await waitForExpandedViewport(generation);
+  }
 }
 
 export const ACCOUNT_SWITCHER_COMPACT_HEIGHT = 190;
@@ -200,6 +260,18 @@ export async function setWidgetClip(expanded: boolean): Promise<void> {
   await invoke("set_widget_clip", { expanded });
 }
 
+export async function setWidgetClipProgress(progress: number): Promise<void> {
+  if (!isTauri()) return;
+  const { invoke } = await getCoreApi();
+  await invoke("set_widget_clip_progress", { progress: Math.max(0, Math.min(1, progress)) });
+}
+
+export function isPlausibleWidgetCssScale(scale: number, nativeScale: number): boolean {
+  if (!Number.isFinite(scale) || scale <= 0) return false;
+  if (!Number.isFinite(nativeScale) || nativeScale <= 0) return true;
+  return scale >= nativeScale * 0.5 && scale <= nativeScale * 1.5;
+}
+
 export async function syncWidgetCssScale(cssViewportWidth: number): Promise<void> {
   if (!isTauri() || !Number.isFinite(cssViewportWidth) || cssViewportWidth <= 0) return;
   const [{ invoke }, { getCurrentWindow }] = await Promise.all([
@@ -210,9 +282,13 @@ export async function syncWidgetCssScale(cssViewportWidth: number): Promise<void
   // window. The WebView viewport occupies the client area, so using the outer
   // width overestimates the CSS-to-physical scale and lets the native blur
   // surface protrude beyond the card's antialiased corners.
-  const physicalSize = await getCurrentWindow().innerSize();
+  const [physicalSize, nativeScale] = await Promise.all([
+    getCurrentWindow().innerSize(),
+    getCurrentWindow().scaleFactor(),
+  ]);
+  if (Math.abs(window.innerWidth - cssViewportWidth) > 1) return;
   const scale = physicalSize.width / cssViewportWidth;
-  if (!Number.isFinite(scale) || scale <= 0) return;
+  if (!isPlausibleWidgetCssScale(scale, nativeScale)) return;
   if (lastSyncedWidgetCssScale !== null && Math.abs(scale - lastSyncedWidgetCssScale) < 0.001) {
     return;
   }

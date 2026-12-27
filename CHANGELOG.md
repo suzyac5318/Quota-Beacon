@@ -2,6 +2,13 @@
 
 本文件记录本仓库可核实的版本与开发里程碑。未创建 Git 提交或标签的工作统一标记为“未发布”，不追溯虚构版本号。
 
+## 1.11.13 — 2026-12-27
+
+- 修复悬浮球悬停展开时透明原生毛玻璃层抢跑于彩色卡片的问题（方案 A）：保留现有毛玻璃透明度、颜色、描边、`BLUR_AMOUNT = 4.5`、`BLUR_EDGE_INSET = 1.0` 及动画曲线不变，不修改 `src/styles.css`。
+- 在 `setWidgetExpanded(true)` 中增加 WebView2 视口就绪门控（等待 `innerWidth/innerHeight > 120` 并完成一帧提交后再触发卡片展开），避免旧 `100×100` 视口抢跑。
+- 新增闭环进度同步接口 `set_widget_clip_progress` 与前端几何测量模块 `src/lib/widgetClipSync.ts`，按 `.quota-card` 真实 `getBoundingClientRect()` 驱动原生模糊层尺寸，并通过 2 帧提交缓冲确保原生模糊层严格不超过彩色卡片边界；同时用 `CLIP_PROGRESS_SET` 保护启动 600ms 初始化不覆盖已同步进度。
+- 修正 `syncWidgetCssScale` 在 `100 ↔ 320` 扩缩窗瞬间的异步比例竞态，前后端同步校验 CSS/原生像素比例合理区间。
+
 ## 1.11.12 — 2026-12-26
 
 - 调整反重力（Antigravity）展开卡片 `Gemini 5h` 与 `Claude 5h` 列为列内标签与数字互相居中（`align-items: center; width: fit-content;`），并将三列轨道设为 `max-content minmax(0, 1fr) 74px`，左列贴齐额度线左端（`justify-self: start`）、中列在剩余空间自动居中（`justify-self: center`）。

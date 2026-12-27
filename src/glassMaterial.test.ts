@@ -50,6 +50,11 @@ describe("Windows glass material", () => {
     expect(nativeMaterial).toContain("native_morph_curve_matches_css_keyframes");
     expect(nativeMaterial).toContain("compact_surface_tracks_webview_pixel_scale_without_corner_overhang");
     expect(nativeMaterial).toContain("WEBVIEW_SCALE_BITS");
+    expect(nativeMaterial).toContain("CLIP_PROGRESS_SET");
+    expect(nativeMaterial).toContain("set_widget_clip_progress");
+    expect(nativeMaterial).toContain("is_plausible_css_scale");
+    expect(nativeMaterial).toContain("plausible_css_scale_rejects_transient_resize_mismatch");
+    expect(nativeMaterial).toContain("clip_progress_normalizes_and_clamps_to_unit_interval");
     expect(nativeMaterial).toContain("BLUR_WINDOWS");
     expect(nativeMaterial).toContain('(\"palette\", BlurWindowKind::Palette)');
     expect(nativeMaterial).toContain('(\"palette-editor\", BlurWindowKind::PaletteEditor)');
@@ -75,11 +80,15 @@ describe("Windows glass material", () => {
     expect(nativeApp).toContain("window_material::hide_window_material()");
     expect(nativeApp).toContain("window_material::destroy_window_materials()");
     expect(nativeApp).toContain("set_widget_css_scale");
+    expect(nativeApp).toContain("set_widget_clip_progress");
     expect(frontendApp).toContain("syncWidgetCssScale(window.innerWidth)");
     expect(frontendApp).toContain('window.visualViewport?.addEventListener("resize", syncScale)');
     expect(frontendBridge).toContain("getCurrentWindow().innerSize()");
     expect(frontendBridge).not.toContain("getCurrentWindow().outerSize()");
     expect(frontendBridge).toContain("physicalSize.width / cssViewportWidth");
+    expect(frontendBridge).toContain("setWidgetClipProgress");
+    expect(frontendBridge).toContain("waitForExpandedViewport");
+    expect(frontendBridge).toContain("isPlausibleWidgetCssScale");
     expect(nativeApp).toContain('position_palette_windows(&app)?;\n    window_material::sync_window_material(&app);');
     expect(nativeApp).toContain("window_material::animate_palette_material(app.clone(), true)");
     expect(nativeApp).toContain("window_material::animate_palette_material(app.clone(), false)");

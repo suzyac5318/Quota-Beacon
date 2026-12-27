@@ -1323,6 +1323,11 @@ fn set_widget_clip(expanded: bool, app: AppHandle) {
 }
 
 #[tauri::command]
+fn set_widget_clip_progress(progress: f32, app: AppHandle) {
+    window_material::set_widget_clip_progress(&app, progress);
+}
+
+#[tauri::command]
 fn set_widget_css_scale(scale: f64, app: AppHandle) {
     window_material::set_widget_css_scale(&app, scale as f32);
 }
@@ -1650,6 +1655,7 @@ pub fn run() {
             set_widget_locked,
             set_widget_always_on_top,
             set_widget_clip,
+            set_widget_clip_progress,
             set_widget_css_scale,
             open_palette_preview,
             update_palette_preview,
