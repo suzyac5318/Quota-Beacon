@@ -8,7 +8,21 @@ Quota Beacon Windows（聚合版）是一款独立维护、local-first 的 Tauri
 
 > 当前 Windows 版本：`1.11.15`
 
-![Quota Beacon 产品主视觉](docs/images/quota-beacon-overview.jpg)
+### Codex 额度展示
+
+<p align="center">
+  <img src="docs/images/codex-100.png" width="32%" alt="Codex 100%" />
+  <img src="docs/images/codex-50.png" width="32%" alt="Codex 50%" />
+  <img src="docs/images/codex-7.png" width="32%" alt="Codex 7%" />
+</p>
+
+### 反重力的额度展示
+
+<p align="center">
+  <img src="docs/images/antigravity-98.png" width="32%" alt="反重力 98%" />
+  <img src="docs/images/antigravity-55.png" width="32%" alt="反重力 55%" />
+  <img src="docs/images/antigravity-19.png" width="32%" alt="反重力 19%" />
+</p>
 
 ![Quota Beacon 额度配色系统](docs/images/quota-beacon-color-system.jpg)
 
