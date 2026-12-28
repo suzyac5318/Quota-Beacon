@@ -69,6 +69,13 @@ describe("Windows glass material", () => {
     expect(nativeMaterial).toContain("(0.60, 1.018)");
     expect(nativeMaterial).toContain("blur surface geometry mismatch");
     expect(nativeMaterial).toContain("ShowWindow(surface, SW_HIDE)");
+    expect(nativeMaterial).toContain("surface_needs_rebuild");
+    expect(nativeMaterial).toContain("should_enable_blur_surface");
+    expect(nativeMaterial).toContain("MATERIAL_EPOCH");
+    expect(nativeMaterial).toContain("MAIN_THREAD_ID");
+    expect(nativeMaterial).toContain("DestroyWindow");
+    expect(nativeMaterial).toContain("WS_EX_TOPMOST");
+    expect(nativeMaterial).toContain("refresh_window_materials");
     expect(nativeMaterial).not.toContain("DWMSBT_TRANSIENTWINDOW");
     expect(nativeMaterial).not.toContain("SetWindowCompositionAttribute");
     expect(nativeMaterial).not.toContain("GLASS_TINT");
@@ -79,6 +86,7 @@ describe("Windows glass material", () => {
     expect(nativeApp).toContain("WindowEvent::ScaleFactorChanged { .. }");
     expect(nativeApp).toContain("window_material::hide_window_material()");
     expect(nativeApp).toContain("window_material::destroy_window_materials()");
+    expect(nativeApp).toContain("window_material::refresh_window_materials");
     expect(nativeApp).toContain("set_widget_css_scale");
     expect(nativeApp).toContain("set_widget_clip_progress");
     expect(frontendApp).toContain("syncWidgetCssScale(window.innerWidth)");

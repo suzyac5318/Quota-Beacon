@@ -1375,6 +1375,7 @@ fn open_account_switcher(
     window_material::sync_window_material(&app);
     let view = publish_account_vault(&app, state.inner())?;
     let _ = account.set_focus();
+    window_material::sync_window_material_for(&app, "account-switcher");
     Ok(view)
 }
 
@@ -2044,6 +2045,7 @@ pub fn run() {
                 if window.label() == "palette" || window.label() == "palette-editor" {
                     finish_palette_preview(window.app_handle());
                 } else if window.label() == "account-switcher" {
+                    window_material::sync_window_material_for(window.app_handle(), "account-switcher");
                     let _ = window.app_handle().emit_to("widget", "account-switcher-closed", ());
                 } else if window.label() == "widget" {
                     finish_palette_preview(window.app_handle());
@@ -2057,6 +2059,7 @@ pub fn run() {
         .expect("failed to build Quota Beacon");
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Resumed) {
+            window_material::refresh_window_materials(app_handle);
             let _ = app_handle.emit_to("widget", "refresh-requested", "auto");
         }
         if matches!(event, tauri::RunEvent::Exit) {

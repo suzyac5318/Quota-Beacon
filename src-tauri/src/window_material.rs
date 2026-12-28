@@ -44,13 +44,22 @@ use windows_numerics::Vector2;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH},
+    Graphics::Dwm::{
+        DwmGetWindowAttribute, DwmIsCompositionEnabled, DwmSetWindowAttribute,
+        DWMWA_USE_HOSTBACKDROPBRUSH,
+    },
     System::LibraryLoader::GetModuleHandleW,
+    System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+    System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+    System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, IsWindow, IsWindowVisible,
-        RegisterClassW, SetWindowPos, ShowWindow, HTTRANSPARENT, MA_NOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongW, GetWindowRect, IsWindow,
+        IsWindowVisible, RegisterClassW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HTTRANSPARENT,
+        MA_NOACTIVATE, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED,
+        WM_MOUSEACTIVATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     },
 };
 
@@ -98,6 +107,8 @@ const PALETTE_CLOSE_TRANSFORM_MS: u64 = 180;
 const EDITOR_CLOSE_OPACITY_MS: u64 = 130;
 #[cfg(target_os = "windows")]
 const EDITOR_CLOSE_TRANSFORM_MS: u64 = 170;
+#[cfg(target_os = "windows")]
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
 
 // Mirrors --morph-spring in src/styles.css. Keeping the native blur surface on
 // the card's existing curve prevents a second, visibly faster morph.
@@ -142,6 +153,16 @@ static EDITOR_OPACITY_PROGRESS: AtomicI32 = AtomicI32::new(0);
 static WEBVIEW_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "windows")]
 static WEBVIEW_SCALE_VERIFIED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "windows")]
+static MATERIAL_EPOCH: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "windows")]
+static MATERIAL_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static SHARED_COMPOSITOR: Mutex<Option<(u64, Compositor)>> = Mutex::new(None);
 
 #[cfg(target_os = "windows")]
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
@@ -230,13 +251,20 @@ struct CompositionSurface {
 }
 
 #[cfg(target_os = "windows")]
+struct BlurSurface {
+    hwnd: isize,
+    topmost: bool,
+    epoch: u64,
+    composition: CompositionSurface,
+}
+
+#[cfg(target_os = "windows")]
 struct BlurWindow {
     label: &'static str,
     kind: BlurWindowKind,
     parent: isize,
-    surface: isize,
+    surface: Option<BlurSurface>,
     sync_verified: AtomicBool,
-    composition: CompositionSurface,
 }
 
 #[cfg(target_os = "windows")]
@@ -266,6 +294,54 @@ static WINDOW_CLASS: OnceLock<Result<(), String>> = OnceLock::new();
 static DISPATCHER_QUEUE: OnceLock<Result<DispatcherQueueController, String>> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
+fn is_immersive_color_set_change(lparam: LPARAM) -> bool {
+    if lparam == 0 {
+        return true;
+    }
+    const TARGET: &str = "ImmersiveColorSet";
+    const MAX_LEN: usize = 64;
+    let ptr = lparam as *const u16;
+    let mut len = 0usize;
+    while len < MAX_LEN {
+        if unsafe { *ptr.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == MAX_LEN {
+        return false;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice).eq_ignore_ascii_case(TARGET)
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_material_refresh() {
+    MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let Some(app) = APP_HANDLE.get() else {
+        return;
+    };
+    if MATERIAL_REFRESH_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    if let Some(window) = app.get_webview_window("widget") {
+        let sync_app = app.clone();
+        let dispatched = window.run_on_main_thread(move || {
+            MATERIAL_REFRESH_PENDING.store(false, Ordering::SeqCst);
+            sync_window_material_on_main_thread(&sync_app);
+        });
+        if dispatched.is_err() {
+            MATERIAL_REFRESH_PENDING.store(false, Ordering::SeqCst);
+        }
+    } else {
+        MATERIAL_REFRESH_PENDING.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn blur_window_proc(
     hwnd: HWND,
     message: u32,
@@ -275,6 +351,27 @@ unsafe extern "system" fn blur_window_proc(
     match message {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE => {
+            schedule_material_refresh();
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_POWERBROADCAST => {
+            if matches!(
+                wparam,
+                x if x == PBT_APMPOWERSTATUSCHANGE as usize
+                    || x == PBT_APMRESUMEAUTOMATIC as usize
+                    || x == PBT_APMRESUMESUSPEND
+            ) {
+                schedule_material_refresh();
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_SETTINGCHANGE => {
+            if is_immersive_color_set_change(lparam) {
+                schedule_material_refresh();
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
@@ -363,10 +460,99 @@ fn enable_host_backdrop(hwnd: HWND) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn create_composition_surface(surface: HWND) -> Result<CompositionSurface, String> {
-    enable_host_backdrop(surface)?;
+fn should_enable_blur_surface(
+    composition_enabled: bool,
+    transparency_enabled: bool,
+    battery_saver_active: bool,
+) -> bool {
+    composition_enabled && transparency_enabled && !battery_saver_active
+}
+
+#[cfg(target_os = "windows")]
+fn surface_needs_rebuild(
+    has_surface: bool,
+    handle_valid: bool,
+    surface_topmost: bool,
+    parent_topmost: bool,
+    surface_epoch: u64,
+    current_epoch: u64,
+) -> bool {
+    !has_surface || !handle_valid || surface_topmost != parent_topmost || surface_epoch != current_epoch
+}
+
+#[cfg(target_os = "windows")]
+fn system_blur_supported() -> bool {
+    let mut composition_enabled = 0i32;
+    let dwm_ok = unsafe { DwmIsCompositionEnabled(&mut composition_enabled) } >= 0;
+    let composition = if dwm_ok {
+        composition_enabled != 0
+    } else {
+        true
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "EnableTransparency\0".encode_utf16().collect();
+    let mut transparency_value = 1u32;
+    let mut data_size = std::mem::size_of::<u32>() as u32;
+    let reg_status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut transparency_value as *mut u32).cast(),
+            &mut data_size,
+        )
+    };
+    let transparency = if reg_status == 0 {
+        transparency_value != 0
+    } else {
+        true
+    };
+
+    let mut power_status = SYSTEM_POWER_STATUS::default();
+    let power_ok = unsafe { GetSystemPowerStatus(&mut power_status) } != 0;
+    let battery_saver_active = power_ok && power_status.SystemStatusFlag != 0;
+
+    should_enable_blur_surface(composition, transparency, battery_saver_active)
+}
+
+#[cfg(target_os = "windows")]
+fn on_main_thread() -> bool {
+    let main_id = MAIN_THREAD_ID.load(Ordering::SeqCst);
+    main_id != 0 && main_id == unsafe { GetCurrentThreadId() }
+}
+
+#[cfg(target_os = "windows")]
+fn get_or_create_compositor(epoch: u64) -> Result<Compositor, String> {
     ensure_dispatcher_queue()?;
+    let mut guard = SHARED_COMPOSITOR
+        .lock()
+        .map_err(|_| "compositor mutex poisoned".to_string())?;
+    if let Some((cached_epoch, compositor)) = guard.as_ref() {
+        if *cached_epoch == epoch {
+            return Ok(compositor.clone());
+        }
+    }
     let compositor = Compositor::new().map_err(|error| format!("create compositor: {error}"))?;
+    *guard = Some((epoch, compositor.clone()));
+    Ok(compositor)
+}
+
+#[cfg(target_os = "windows")]
+fn reset_shared_compositor() {
+    if let Ok(mut guard) = SHARED_COMPOSITOR.lock() {
+        *guard = None;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn create_composition_surface(surface: HWND, epoch: u64) -> Result<CompositionSurface, String> {
+    enable_host_backdrop(surface)?;
+    let compositor = get_or_create_compositor(epoch)?;
     let interop: ICompositorDesktopInterop = compositor
         .cast()
         .map_err(|error| format!("get desktop compositor interop: {error}"))?;
@@ -433,23 +619,35 @@ fn create_composition_surface(surface: HWND) -> Result<CompositionSurface, Strin
 }
 
 #[cfg(target_os = "windows")]
-fn create_blur_window() -> Result<(HWND, CompositionSurface), String> {
+fn create_blur_window(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    topmost: bool,
+    epoch: u64,
+) -> Result<BlurSurface, String> {
     ensure_window_class()?;
     let name = class_name();
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
     if instance.is_null() {
         return Err("GetModuleHandleW failed".to_string());
     }
+    let mut ex_style =
+        WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+    if topmost {
+        ex_style |= WS_EX_TOPMOST;
+    }
     let surface = unsafe {
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            ex_style,
             name.as_ptr(),
             name.as_ptr(),
             WS_POPUP,
-            0,
-            0,
-            1,
-            1,
+            x,
+            y,
+            width.max(1),
+            height.max(1),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -459,12 +657,32 @@ fn create_blur_window() -> Result<(HWND, CompositionSurface), String> {
     if surface.is_null() {
         return Err("CreateWindowExW failed".to_string());
     }
-    match create_composition_surface(surface) {
-        Ok(composition) => Ok((surface, composition)),
+    match create_composition_surface(surface, epoch) {
+        Ok(composition) => Ok(BlurSurface {
+            hwnd: surface as isize,
+            topmost,
+            epoch,
+            composition,
+        }),
         Err(error) => {
             unsafe { DestroyWindow(surface) };
             Err(error)
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn teardown_blur_surface(window: &mut BlurWindow) {
+    let Some(surface) = window.surface.take() else {
+        return;
+    };
+    let hwnd = surface.hwnd as HWND;
+    if unsafe { IsWindow(hwnd) } != 0 && unsafe { IsWindowVisible(hwnd) } != 0 {
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+    drop(surface.composition);
+    if unsafe { IsWindow(hwnd) } != 0 {
+        unsafe { DestroyWindow(hwnd) };
     }
 }
 
@@ -607,17 +825,48 @@ fn active_window_scale(app: &AppHandle, label: &str) -> f32 {
 }
 
 #[cfg(target_os = "windows")]
-fn sync_blur_window(window: &BlurWindow, app: &AppHandle) -> Result<(), String> {
+fn apply_surface_visuals(
+    composition: &CompositionSurface,
+    geometry: SurfaceGeometry,
+    opacity: f32,
+) -> Result<(), String> {
+    let size = Vector2 {
+        X: geometry.width as f32,
+        Y: geometry.height as f32,
+    };
+    let radius = Vector2 {
+        X: geometry.radius,
+        Y: geometry.radius,
+    };
+    composition
+        .sprite
+        .SetOpacity(opacity.clamp(0.0, 1.0))
+        .map_err(|error| format!("set blur opacity: {error}"))?;
+    composition
+        .sprite
+        .SetSize(size)
+        .map_err(|error| format!("set blur size: {error}"))?;
+    composition
+        .geometry
+        .SetSize(size)
+        .map_err(|error| format!("set clip size: {error}"))?;
+    composition
+        .geometry
+        .SetCornerRadius(radius)
+        .map_err(|error| format!("set clip radius: {error}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn sync_blur_window(window: &mut BlurWindow, app: &AppHandle) -> Result<(), String> {
     let parent = window.parent as HWND;
-    let surface = window.surface as HWND;
-    if unsafe { IsWindowVisible(parent) } == 0 {
-        if unsafe { IsWindowVisible(surface) } != 0 {
-            unsafe { ShowWindow(surface, SW_HIDE) };
-        }
+    if unsafe { IsWindowVisible(parent) } == 0 || !system_blur_supported() {
+        teardown_blur_surface(window);
         return Ok(());
     }
     let mut parent_rect = RECT::default();
     if unsafe { GetWindowRect(parent, &mut parent_rect) } == 0 {
+        teardown_blur_surface(window);
         return Err("GetWindowRect failed".to_string());
     }
     let scale = active_window_scale(app, window.label);
@@ -638,40 +887,71 @@ fn sync_blur_window(window: &BlurWindow, app: &AppHandle) -> Result<(), String> 
         }
         BlurWindowKind::Control => (control_geometry(parent_rect, scale, 1.0), 1.0),
     };
-    let size = Vector2 {
-        X: geometry.width as f32,
-        Y: geometry.height as f32,
+    let parent_topmost = (unsafe { GetWindowLongW(parent, GWL_EXSTYLE) } & WS_EX_TOPMOST as i32) != 0;
+    let current_epoch = MATERIAL_EPOCH.load(Ordering::SeqCst);
+    let needs_rebuild = match window.surface.as_ref() {
+        Some(surface) => surface_needs_rebuild(
+            true,
+            unsafe { IsWindow(surface.hwnd as HWND) } != 0,
+            surface.topmost,
+            parent_topmost,
+            surface.epoch,
+            current_epoch,
+        ),
+        None => surface_needs_rebuild(false, false, false, parent_topmost, 0, current_epoch),
     };
-    let radius = Vector2 {
-        X: geometry.radius,
-        Y: geometry.radius,
+    let target_x = parent_rect.left + geometry.x;
+    let target_y = parent_rect.top + geometry.y;
+    if needs_rebuild {
+        teardown_blur_surface(window);
+        window.surface = Some(create_blur_window(
+            target_x,
+            target_y,
+            geometry.width,
+            geometry.height,
+            parent_topmost,
+            current_epoch,
+        )?);
+    }
+
+    let apply_result = {
+        let surface_ref = window
+            .surface
+            .as_ref()
+            .ok_or_else(|| "blur surface missing after creation".to_string())?;
+        apply_surface_visuals(&surface_ref.composition, geometry, opacity)
     };
-    window
-        .composition
-        .sprite
-        .SetOpacity(opacity.clamp(0.0, 1.0))
-        .map_err(|error| format!("set blur opacity: {error}"))?;
-    window
-        .composition
-        .sprite
-        .SetSize(size)
-        .map_err(|error| format!("set blur size: {error}"))?;
-    window
-        .composition
-        .geometry
-        .SetSize(size)
-        .map_err(|error| format!("set clip size: {error}"))?;
-    window
-        .composition
-        .geometry
-        .SetCornerRadius(radius)
-        .map_err(|error| format!("set clip radius: {error}"))?;
+    if let Err(first_error) = apply_result {
+        eprintln!(
+            "{} light blur visual update failed ({first_error}); rebuilding compositor and surface",
+            window.label
+        );
+        let retry_epoch = MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        reset_shared_compositor();
+        teardown_blur_surface(window);
+        let rebuilt = create_blur_window(
+            target_x,
+            target_y,
+            geometry.width,
+            geometry.height,
+            parent_topmost,
+            retry_epoch,
+        )?;
+        apply_surface_visuals(&rebuilt.composition, geometry, opacity)?;
+        window.surface = Some(rebuilt);
+    }
+
+    let surface = window
+        .surface
+        .as_ref()
+        .ok_or_else(|| "blur surface missing before SetWindowPos".to_string())?
+        .hwnd as HWND;
     let result = unsafe {
         SetWindowPos(
             surface,
             parent,
-            parent_rect.left + geometry.x,
-            parent_rect.top + geometry.y,
+            target_x,
+            target_y,
             geometry.width,
             geometry.height,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
@@ -681,10 +961,10 @@ fn sync_blur_window(window: &BlurWindow, app: &AppHandle) -> Result<(), String> 
         return Err("SetWindowPos failed".to_string());
     }
     let expected = RECT {
-        left: parent_rect.left + geometry.x,
-        top: parent_rect.top + geometry.y,
-        right: parent_rect.left + geometry.x + geometry.width,
-        bottom: parent_rect.top + geometry.y + geometry.height,
+        left: target_x,
+        top: target_y,
+        right: target_x + geometry.width,
+        bottom: target_y + geometry.height,
     };
     let mut actual = RECT::default();
     if unsafe { GetWindowRect(surface, &mut actual) } == 0 {
@@ -725,14 +1005,14 @@ fn sync_blur_window(window: &BlurWindow, app: &AppHandle) -> Result<(), String> 
 }
 
 #[cfg(target_os = "windows")]
-pub fn sync_window_material(app: &AppHandle) {
+fn sync_window_material_on_main_thread(app: &AppHandle) {
     let Some(slot) = BLUR_WINDOWS.get() else {
         return;
     };
-    let Ok(slot) = slot.lock() else {
+    let Ok(mut slot) = slot.lock() else {
         return;
     };
-    for window in slot.iter() {
+    for window in slot.iter_mut() {
         if let Err(error) = sync_blur_window(window, app) {
             eprintln!("{} light blur sync failed: {error}", window.label);
         }
@@ -740,18 +1020,53 @@ pub fn sync_window_material(app: &AppHandle) {
 }
 
 #[cfg(target_os = "windows")]
-pub fn sync_window_material_for(app: &AppHandle, label: &str) {
+fn sync_window_material_for_on_main_thread(app: &AppHandle, label: &str) {
     let Some(slot) = BLUR_WINDOWS.get() else {
         return;
     };
-    let Ok(slot) = slot.lock() else {
+    let Ok(mut slot) = slot.lock() else {
         return;
     };
-    if let Some(window) = slot.iter().find(|window| window.label == label) {
+    if let Some(window) = slot.iter_mut().find(|window| window.label == label) {
         if let Err(error) = sync_blur_window(window, app) {
             eprintln!("{} light blur sync failed: {error}", window.label);
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn sync_window_material(app: &AppHandle) {
+    if on_main_thread() {
+        sync_window_material_on_main_thread(app);
+        return;
+    }
+    if let Some(window) = app.get_webview_window("widget") {
+        let sync_app = app.clone();
+        let _ = window.run_on_main_thread(move || {
+            sync_window_material_on_main_thread(&sync_app);
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn sync_window_material_for(app: &AppHandle, label: &str) {
+    if on_main_thread() {
+        sync_window_material_for_on_main_thread(app, label);
+        return;
+    }
+    if let Some(window) = app.get_webview_window("widget") {
+        let sync_app = app.clone();
+        let target_label = label.to_string();
+        let _ = window.run_on_main_thread(move || {
+            sync_window_material_for_on_main_thread(&sync_app, &target_label);
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn refresh_window_materials(app: &AppHandle) {
+    MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst);
+    sync_window_material(app);
 }
 
 #[cfg(target_os = "windows")]
@@ -827,16 +1142,33 @@ pub fn set_widget_clip_progress(app: &AppHandle, progress: f32) {
 }
 
 #[cfg(target_os = "windows")]
-pub fn hide_window_material() {
+fn hide_window_material_on_main_thread() {
     let Some(slot) = BLUR_WINDOWS.get() else {
         return;
     };
-    let Ok(slot) = slot.lock() else {
+    let Ok(mut slot) = slot.lock() else {
         return;
     };
-    for window in slot.iter() {
-        unsafe { ShowWindow(window.surface as HWND, SW_HIDE) };
+    for window in slot.iter_mut() {
+        teardown_blur_surface(window);
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn hide_window_material() {
+    if on_main_thread() {
+        hide_window_material_on_main_thread();
+        return;
+    }
+    if let Some(app) = APP_HANDLE.get() {
+        if let Some(window) = app.get_webview_window("widget") {
+            let _ = window.run_on_main_thread(move || {
+                hide_window_material_on_main_thread();
+            });
+            return;
+        }
+    }
+    hide_window_material_on_main_thread();
 }
 
 #[cfg(target_os = "windows")]
@@ -1022,6 +1354,8 @@ pub fn animate_palette_material(app: AppHandle, opening: bool) {
 
 #[cfg(target_os = "windows")]
 pub fn apply_window_materials(app: &AppHandle) {
+    MAIN_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+    let _ = APP_HANDLE.set(app.clone());
     let Some(widget) = app.get_webview_window("widget") else {
         eprintln!("light blur skipped: widget window missing");
         return;
@@ -1055,24 +1389,16 @@ pub fn apply_window_materials(app: &AppHandle) {
             eprintln!("{label} light blur skipped: HWND unavailable");
             continue;
         };
-        match create_blur_window() {
-            Ok((surface, composition)) => {
-                slot.push(BlurWindow {
-                    label,
-                    kind,
-                    parent: parent.0 as isize,
-                    surface: surface as isize,
-                    sync_verified: AtomicBool::new(false),
-                    composition,
-                });
-                eprintln!("{label} light rounded host-backdrop blur attached");
-            }
-            Err(error) => {
-                eprintln!("{label} light blur unavailable: {error}");
-            }
-        }
+        slot.push(BlurWindow {
+            label,
+            kind,
+            parent: parent.0 as isize,
+            surface: None,
+            sync_verified: AtomicBool::new(false),
+        });
+        eprintln!("{label} light rounded host-backdrop blur registered");
     }
-    for window in slot.iter() {
+    for window in slot.iter_mut() {
         if let Err(error) = sync_blur_window(window, app) {
             eprintln!("{} light blur initial sync failed: {error}", window.label);
         }
@@ -1081,17 +1407,14 @@ pub fn apply_window_materials(app: &AppHandle) {
 
 #[cfg(target_os = "windows")]
 pub fn destroy_window_materials() {
-    let Some(slot) = BLUR_WINDOWS.get() else {
-        return;
-    };
-    let Ok(mut slot) = slot.lock() else {
-        return;
-    };
-    for window in slot.drain(..) {
-        if unsafe { IsWindow(window.surface as HWND) } != 0 {
-            unsafe { DestroyWindow(window.surface as HWND) };
+    if let Some(slot) = BLUR_WINDOWS.get() {
+        if let Ok(mut slot) = slot.lock() {
+            for mut window in slot.drain(..) {
+                teardown_blur_surface(&mut window);
+            }
         }
     }
+    reset_shared_compositor();
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -1237,6 +1560,23 @@ mod tests {
         assert_eq!(normalize_clip_progress(1.2), 1000);
         assert_eq!(normalize_clip_progress(f32::NAN), 0);
     }
+
+    #[test]
+    fn surface_needs_rebuild_detects_missing_invalid_topmost_and_epoch_changes() {
+        assert!(!surface_needs_rebuild(true, true, true, true, 3, 3));
+        assert!(surface_needs_rebuild(false, false, false, false, 3, 3));
+        assert!(surface_needs_rebuild(true, false, true, true, 3, 3));
+        assert!(surface_needs_rebuild(true, true, false, true, 3, 3));
+        assert!(surface_needs_rebuild(true, true, true, true, 2, 3));
+    }
+
+    #[test]
+    fn blur_surface_disables_when_transparency_off_or_battery_saver_active() {
+        assert!(should_enable_blur_surface(true, true, false));
+        assert!(!should_enable_blur_surface(false, true, false));
+        assert!(!should_enable_blur_surface(true, false, false));
+        assert!(!should_enable_blur_surface(true, true, true));
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1247,6 +1587,9 @@ pub fn sync_window_material(_app: &AppHandle) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn sync_window_material_for(_app: &AppHandle, _label: &str) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn refresh_window_materials(_app: &AppHandle) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_widget_css_scale(_app: &AppHandle, _scale: f32) {}

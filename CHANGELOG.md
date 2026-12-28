@@ -2,6 +2,13 @@
 
 本文件记录本仓库可核实的版本与开发里程碑。未创建 Git 提交或标签的工作统一标记为“未发布”，不追溯虚构版本号。
 
+## 1.11.16 — 2026-12-28
+
+- 修复账号切换弹窗与调色盘等隐藏弹窗的 Windows 原生毛玻璃层 `QuotaBeaconLightBlur` 在隐藏/重显或电源、透明、合成状态变化后退化为纯黑底（导致半透明界面整体发灰发暗）的问题。
+- 重构 `src-tauri/src/window_material.rs`：改为隐藏即销毁、显示即按父窗真实位置/尺寸/置顶状态（创建时直接带 `WS_EX_TOPMOST`）新建模糊表面；共享主线程 `Compositor` 并按 `MATERIAL_EPOCH` 失效重建；在 WinRT 属性更新失败时自动递增 epoch 并重建重试。
+- 增加主线程守卫（`MAIN_THREAD_ID` + `run_on_main_thread`），杜绝异步定时器或后台线程跨线程操作 HWND / STA 合成对象；增加 DWM 合成、系统透明开关与节能模式检测，异常状态下降级为 CSS 透明样式而非垫出黑底。
+- 监听 `WM_DWMCOMPOSITIONCHANGED`、`WM_DISPLAYCHANGE`、`WM_POWERBROADCAST`、`WM_SETTINGCHANGE`（`ImmersiveColorSet`）及 `RunEvent::Resumed` 自动刷新模糊层；在 `open_account_switcher` 聚焦后及 `account-switcher` 关闭请求时同步对应模糊层。
+
 ## 1.11.15 — 2026-12-28
 
 - 新增反重力（Antigravity）会话/登录文件纯元数据监控（仅读取 `modified` 与文件长度，不读取令牌内容）：检测到账号变更后立即中止在途旧 `agy` 子进程、清空旧缓存、推送 `antigravity-account-changed` 清除界面旧数据并旁路缓存立刻刷新；磁盘缓存升级为 schema v2 绑定会话版本（兼容旧 v1），重启后不再误显旧账号额度。
