@@ -2,6 +2,13 @@
 
 本文件记录本仓库可核实的版本与开发里程碑。未创建 Git 提交或标签的工作统一标记为“未发布”，不追溯虚构版本号。
 
+## 1.11.17 — 2026-12-28
+
+- 修复 Windows 主卡片常驻原生毛玻璃层 `QuotaBeaconLightBlur` 在锁屏解锁、显示器熄屏唤醒、资源管理器重建或运行中无事件通知的情况下，被 DWM 静默切断宿主背景采样绑定并回退为纯黑底的问题。
+- 新增常驻隐藏顶层事件监听窗 `QuotaBeaconMaterialWatcher`：集中监听锁屏/解锁（`WM_WTSSESSION_CHANGE`）、显示器熄屏亮屏/合盖/节能切换（`PBT_POWERSETTINGCHANGE`）、现代待机恢复（`RegisterSuspendResumeNotification`）、`WM_DWMCOMPOSITIONCHANGED`、`WM_DWMNCRENDERINGCHANGED`、`WM_DISPLAYCHANGE`、`WM_SETTINGCHANGE`（`ImmersiveColorSet`）及 `TaskbarCreated`，并在关键切换后追加 500ms 延迟二次稳态刷新；`blur_window_proc` 精简为只处理穿透与不激活消息。
+- 将模糊层重建升级为双缓冲无感无缝替换：先在父窗正后方创建、定位、校验并再次确认 `DWMWA_USE_HOSTBACKDROPBRUSH` 后再销毁旧表面，避免闪烁或黑闪；几何校验失败路径隐藏后同步销毁旧表面，杜绝僵尸句柄。
+- 新增主卡片启动稳态重建（1800ms 后）与低频无感自愈看门狗（`WIDGET_SURFACE_TTL = 180s`，仅在窗口可见且展开/折叠动画落定后触发），并在托盘“立即刷新”菜单中联动 `refresh_window_materials` 提供一键恢复入口。
+
 ## 1.11.16 — 2026-12-28
 
 - 修复账号切换弹窗与调色盘等隐藏弹窗的 Windows 原生毛玻璃层 `QuotaBeaconLightBlur` 在隐藏/重显或电源、透明、合成状态变化后退化为纯黑底（导致半透明界面整体发灰发暗）的问题。

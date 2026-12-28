@@ -1,9 +1,12 @@
 use tauri::AppHandle;
 
 #[cfg(target_os = "windows")]
-use std::sync::{
-    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
-    Mutex, OnceLock,
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 #[cfg(target_os = "windows")]
 use tauri::Manager;
@@ -42,6 +45,8 @@ use windows_core::{implement, Error as WindowsError, Interface, HRESULT, HSTRING
 #[cfg(target_os = "windows")]
 use windows_numerics::Vector2;
 #[cfg(target_os = "windows")]
+use windows_sys::core::GUID;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Dwm::{
@@ -49,17 +54,31 @@ use windows_sys::Win32::{
         DWMWA_USE_HOSTBACKDROPBRUSH,
     },
     System::LibraryLoader::GetModuleHandleW,
-    System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+    System::Power::{
+        GetSystemPowerStatus, RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
+        UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification, HPOWERNOTIFY,
+        POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS,
+    },
     System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+    System::RemoteDesktop::{
+        WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+    },
+    System::SystemServices::{
+        GUID_CONSOLE_DISPLAY_STATE, GUID_LIDSWITCH_STATE_CHANGE, GUID_MONITOR_POWER_ON,
+        GUID_POWER_SAVING_STATUS, GUID_SESSION_DISPLAY_STATUS,
+    },
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongW, GetWindowRect, IsWindow,
-        IsWindowVisible, RegisterClassW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HTTRANSPARENT,
-        MA_NOACTIVATE, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, SWP_NOACTIVATE,
-        SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED,
-        WM_MOUSEACTIVATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        IsWindowVisible, RegisterClassW, RegisterWindowMessageW, SetWindowPos, ShowWindow,
+        DEVICE_NOTIFY_WINDOW_HANDLE, GWL_EXSTYLE, HTTRANSPARENT, MA_NOACTIVATE,
+        PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
+        PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED,
+        WM_DWMNCRENDERINGCHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_POWERBROADCAST,
+        WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
+        WTS_SESSION_LOGON, WTS_SESSION_UNLOCK, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     },
 };
 
@@ -108,7 +127,11 @@ const EDITOR_CLOSE_OPACITY_MS: u64 = 130;
 #[cfg(target_os = "windows")]
 const EDITOR_CLOSE_TRANSFORM_MS: u64 = 170;
 #[cfg(target_os = "windows")]
-const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const MATERIAL_SETTLE_DELAY_MS: u64 = 500;
+#[cfg(target_os = "windows")]
+const STARTUP_SETTLE_DELAY_MS: u64 = 1800;
+#[cfg(target_os = "windows")]
+const WIDGET_SURFACE_TTL: Duration = Duration::from_secs(180);
 
 // Mirrors --morph-spring in src/styles.css. Keeping the native blur surface on
 // the card's existing curve prevents a second, visibly faster morph.
@@ -160,9 +183,21 @@ static MATERIAL_EPOCH: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "windows")]
 static MATERIAL_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
+static MATERIAL_SETTLE_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static STARTUP_SETTLE_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static WATCHER_INITIALIZING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "windows")]
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static SHARED_COMPOSITOR: Mutex<Option<(u64, Compositor)>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
+static MATERIAL_WATCHER: Mutex<Option<MaterialWatcher>> = Mutex::new(None);
 
 #[cfg(target_os = "windows")]
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
@@ -255,7 +290,16 @@ struct BlurSurface {
     hwnd: isize,
     topmost: bool,
     epoch: u64,
+    created_at: Instant,
     composition: CompositionSurface,
+}
+
+#[cfg(target_os = "windows")]
+struct MaterialWatcher {
+    hwnd: isize,
+    wts_registered: bool,
+    power_handles: Vec<HPOWERNOTIFY>,
+    suspend_handle: HPOWERNOTIFY,
 }
 
 #[cfg(target_os = "windows")]
@@ -291,6 +335,8 @@ static BLUR_WINDOWS: OnceLock<Mutex<Vec<BlurWindow>>> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static WINDOW_CLASS: OnceLock<Result<(), String>> = OnceLock::new();
 #[cfg(target_os = "windows")]
+static WATCHER_CLASS: OnceLock<Result<(), String>> = OnceLock::new();
+#[cfg(target_os = "windows")]
 static DISPATCHER_QUEUE: OnceLock<Result<DispatcherQueueController, String>> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
@@ -316,8 +362,41 @@ fn is_immersive_color_set_change(lparam: LPARAM) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn schedule_material_refresh() {
-    MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst);
+fn guid_eq(left: GUID, right: GUID) -> bool {
+    (left.data1, left.data2, left.data3, left.data4)
+        == (right.data1, right.data2, right.data3, right.data4)
+}
+
+#[cfg(target_os = "windows")]
+fn is_widget_animation_settled(clip_progress: i32) -> bool {
+    clip_progress <= 0 || clip_progress >= 1000
+}
+
+#[cfg(target_os = "windows")]
+fn should_refresh_on_session_change(wparam: WPARAM) -> bool {
+    matches!(
+        wparam as u32,
+        WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT | WTS_SESSION_LOGON
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn should_refresh_on_power_setting(setting_guid: GUID, value: Option<u32>) -> bool {
+    if guid_eq(setting_guid, GUID_POWER_SAVING_STATUS) {
+        return true;
+    }
+    if guid_eq(setting_guid, GUID_CONSOLE_DISPLAY_STATE)
+        || guid_eq(setting_guid, GUID_SESSION_DISPLAY_STATUS)
+        || guid_eq(setting_guid, GUID_MONITOR_POWER_ON)
+        || guid_eq(setting_guid, GUID_LIDSWITCH_STATE_CHANGE)
+    {
+        return value != Some(0);
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn dispatch_material_refresh() {
     let Some(app) = APP_HANDLE.get() else {
         return;
     };
@@ -342,6 +421,77 @@ fn schedule_material_refresh() {
 }
 
 #[cfg(target_os = "windows")]
+fn schedule_material_refresh(with_settled_followup: bool) {
+    MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst);
+    dispatch_material_refresh();
+    if !with_settled_followup {
+        return;
+    }
+    let generation = MATERIAL_SETTLE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(MATERIAL_SETTLE_DELAY_MS)).await;
+        if MATERIAL_SETTLE_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst);
+        dispatch_material_refresh();
+    });
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn material_watcher_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if WATCHER_INITIALIZING.load(Ordering::SeqCst) {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+    if taskbar_msg != 0 && message == taskbar_msg {
+        schedule_material_refresh(true);
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    match message {
+        WM_DWMCOMPOSITIONCHANGED | WM_DWMNCRENDERINGCHANGED | WM_DISPLAYCHANGE => {
+            schedule_material_refresh(true);
+        }
+        WM_SETTINGCHANGE => {
+            if is_immersive_color_set_change(lparam) {
+                schedule_material_refresh(false);
+            }
+        }
+        WM_WTSSESSION_CHANGE => {
+            if should_refresh_on_session_change(wparam) {
+                schedule_material_refresh(true);
+            }
+        }
+        WM_POWERBROADCAST => match wparam as u32 {
+            PBT_APMPOWERSTATUSCHANGE => schedule_material_refresh(false),
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL => {
+                schedule_material_refresh(true);
+            }
+            PBT_POWERSETTINGCHANGE if lparam != 0 => {
+                let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
+                let value = if setting.DataLength >= std::mem::size_of::<u32>() as u32 {
+                    Some(unsafe { std::ptr::read_unaligned(setting.Data.as_ptr().cast::<u32>()) })
+                } else {
+                    None
+                };
+                if should_refresh_on_power_setting(setting.PowerSetting, value) {
+                    let followup = !guid_eq(setting.PowerSetting, GUID_POWER_SAVING_STATUS);
+                    schedule_material_refresh(followup);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn blur_window_proc(
     hwnd: HWND,
     message: u32,
@@ -351,27 +501,6 @@ unsafe extern "system" fn blur_window_proc(
     match message {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-        WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE => {
-            schedule_material_refresh();
-            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-        }
-        WM_POWERBROADCAST => {
-            if matches!(
-                wparam,
-                x if x == PBT_APMPOWERSTATUSCHANGE as usize
-                    || x == PBT_APMRESUMEAUTOMATIC as usize
-                    || x == PBT_APMRESUMESUSPEND
-            ) {
-                schedule_material_refresh();
-            }
-            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-        }
-        WM_SETTINGCHANGE => {
-            if is_immersive_color_set_change(lparam) {
-                schedule_material_refresh();
-            }
-            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-        }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
@@ -379,6 +508,136 @@ unsafe extern "system" fn blur_window_proc(
 #[cfg(target_os = "windows")]
 fn class_name() -> Vec<u16> {
     "QuotaBeaconLightBlur\0".encode_utf16().collect()
+}
+
+#[cfg(target_os = "windows")]
+fn watcher_class_name() -> Vec<u16> {
+    "QuotaBeaconMaterialWatcher\0".encode_utf16().collect()
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_watcher_class() -> Result<(), String> {
+    WATCHER_CLASS
+        .get_or_init(|| {
+            let name = watcher_class_name();
+            let taskbar_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            let taskbar_msg = unsafe { RegisterWindowMessageW(taskbar_name.as_ptr()) };
+            if taskbar_msg != 0 {
+                TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::SeqCst);
+            }
+            let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+            if instance.is_null() {
+                return Err("GetModuleHandleW failed".to_string());
+            }
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(material_watcher_proc),
+                hInstance: instance,
+                lpszClassName: name.as_ptr(),
+                ..Default::default()
+            };
+            if unsafe { RegisterClassW(&class) } == 0 {
+                let error = unsafe { GetLastError() };
+                if error != ERROR_CLASS_ALREADY_EXISTS {
+                    return Err(format!("RegisterClassW watcher failed with error {error}"));
+                }
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_material_watcher() {
+    let Ok(mut guard) = MATERIAL_WATCHER.lock() else {
+        return;
+    };
+    if let Some(watcher) = guard.as_ref() {
+        if unsafe { IsWindow(watcher.hwnd as HWND) } != 0 {
+            return;
+        }
+    }
+    if let Err(error) = ensure_watcher_class() {
+        eprintln!("material watcher class unavailable: {error}");
+        return;
+    }
+    let name = watcher_class_name();
+    let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if instance.is_null() {
+        eprintln!("material watcher skipped: GetModuleHandleW failed");
+        return;
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            name.as_ptr(),
+            name.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        eprintln!("material watcher skipped: CreateWindowExW failed");
+        return;
+    }
+    // Suppress synchronous initial PBT_POWERSETTINGCHANGE callbacks fired during registration.
+    WATCHER_INITIALIZING.store(true, Ordering::SeqCst);
+    let wts_registered = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0;
+    let suspend_handle =
+        unsafe { RegisterSuspendResumeNotification(hwnd.cast(), DEVICE_NOTIFY_WINDOW_HANDLE) };
+    let guids = [
+        GUID_CONSOLE_DISPLAY_STATE,
+        GUID_SESSION_DISPLAY_STATUS,
+        GUID_MONITOR_POWER_ON,
+        GUID_LIDSWITCH_STATE_CHANGE,
+        GUID_POWER_SAVING_STATUS,
+    ];
+    let mut power_handles = Vec::with_capacity(guids.len());
+    for guid in &guids {
+        let handle = unsafe {
+            RegisterPowerSettingNotification(hwnd.cast(), guid, DEVICE_NOTIFY_WINDOW_HANDLE)
+        };
+        if handle != 0 {
+            power_handles.push(handle);
+        }
+    }
+    WATCHER_INITIALIZING.store(false, Ordering::SeqCst);
+    *guard = Some(MaterialWatcher {
+        hwnd: hwnd as isize,
+        wts_registered,
+        power_handles,
+        suspend_handle,
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn teardown_material_watcher() {
+    let watcher = MATERIAL_WATCHER
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let Some(watcher) = watcher else {
+        return;
+    };
+    let hwnd = watcher.hwnd as HWND;
+    if watcher.suspend_handle != 0 {
+        unsafe { UnregisterSuspendResumeNotification(watcher.suspend_handle) };
+    }
+    for handle in watcher.power_handles {
+        unsafe { UnregisterPowerSettingNotification(handle) };
+    }
+    if watcher.wts_registered && unsafe { IsWindow(hwnd) } != 0 {
+        unsafe { WTSUnRegisterSessionNotification(hwnd) };
+    }
+    if unsafe { IsWindow(hwnd) } != 0 {
+        unsafe { DestroyWindow(hwnd) };
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -460,6 +719,19 @@ fn enable_host_backdrop(hwnd: HWND) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+fn reassert_host_backdrop(hwnd: HWND) {
+    let enabled = 1i32;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH as u32,
+            (&enabled as *const i32).cast(),
+            std::mem::size_of_val(&enabled) as u32,
+        )
+    };
+}
+
+#[cfg(target_os = "windows")]
 fn should_enable_blur_surface(
     composition_enabled: bool,
     transparency_enabled: bool,
@@ -476,8 +748,13 @@ fn surface_needs_rebuild(
     parent_topmost: bool,
     surface_epoch: u64,
     current_epoch: u64,
+    force_refresh: bool,
 ) -> bool {
-    !has_surface || !handle_valid || surface_topmost != parent_topmost || surface_epoch != current_epoch
+    !has_surface
+        || !handle_valid
+        || surface_topmost != parent_topmost
+        || surface_epoch != current_epoch
+        || force_refresh
 }
 
 #[cfg(target_os = "windows")]
@@ -662,6 +939,7 @@ fn create_blur_window(
             hwnd: surface as isize,
             topmost,
             epoch,
+            created_at: Instant::now(),
             composition,
         }),
         Err(error) => {
@@ -672,10 +950,7 @@ fn create_blur_window(
 }
 
 #[cfg(target_os = "windows")]
-fn teardown_blur_surface(window: &mut BlurWindow) {
-    let Some(surface) = window.surface.take() else {
-        return;
-    };
+fn teardown_surface(surface: BlurSurface) {
     let hwnd = surface.hwnd as HWND;
     if unsafe { IsWindow(hwnd) } != 0 && unsafe { IsWindowVisible(hwnd) } != 0 {
         unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -683,6 +958,13 @@ fn teardown_blur_surface(window: &mut BlurWindow) {
     drop(surface.composition);
     if unsafe { IsWindow(hwnd) } != 0 {
         unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn teardown_blur_surface(window: &mut BlurWindow) {
+    if let Some(surface) = window.surface.take() {
+        teardown_surface(surface);
     }
 }
 
@@ -858,94 +1140,13 @@ fn apply_surface_visuals(
 }
 
 #[cfg(target_os = "windows")]
-fn sync_blur_window(window: &mut BlurWindow, app: &AppHandle) -> Result<(), String> {
-    let parent = window.parent as HWND;
-    if unsafe { IsWindowVisible(parent) } == 0 || !system_blur_supported() {
-        teardown_blur_surface(window);
-        return Ok(());
-    }
-    let mut parent_rect = RECT::default();
-    if unsafe { GetWindowRect(parent, &mut parent_rect) } == 0 {
-        teardown_blur_surface(window);
-        return Err("GetWindowRect failed".to_string());
-    }
-    let scale = active_window_scale(app, window.label);
-    let (geometry, opacity) = match window.kind {
-        BlurWindowKind::Widget => {
-            let progress = CLIP_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
-            (widget_geometry(parent_rect, scale, progress), 1.0)
-        }
-        BlurWindowKind::Palette => {
-            let progress = PALETTE_TRANSFORM_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
-            let opacity = PALETTE_OPACITY_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
-            (control_geometry(parent_rect, scale, progress), opacity)
-        }
-        BlurWindowKind::PaletteEditor => {
-            let progress = EDITOR_TRANSFORM_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
-            let opacity = EDITOR_OPACITY_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
-            (control_geometry(parent_rect, scale, progress), opacity)
-        }
-        BlurWindowKind::Control => (control_geometry(parent_rect, scale, 1.0), 1.0),
-    };
-    let parent_topmost = (unsafe { GetWindowLongW(parent, GWL_EXSTYLE) } & WS_EX_TOPMOST as i32) != 0;
-    let current_epoch = MATERIAL_EPOCH.load(Ordering::SeqCst);
-    let needs_rebuild = match window.surface.as_ref() {
-        Some(surface) => surface_needs_rebuild(
-            true,
-            unsafe { IsWindow(surface.hwnd as HWND) } != 0,
-            surface.topmost,
-            parent_topmost,
-            surface.epoch,
-            current_epoch,
-        ),
-        None => surface_needs_rebuild(false, false, false, parent_topmost, 0, current_epoch),
-    };
-    let target_x = parent_rect.left + geometry.x;
-    let target_y = parent_rect.top + geometry.y;
-    if needs_rebuild {
-        teardown_blur_surface(window);
-        window.surface = Some(create_blur_window(
-            target_x,
-            target_y,
-            geometry.width,
-            geometry.height,
-            parent_topmost,
-            current_epoch,
-        )?);
-    }
-
-    let apply_result = {
-        let surface_ref = window
-            .surface
-            .as_ref()
-            .ok_or_else(|| "blur surface missing after creation".to_string())?;
-        apply_surface_visuals(&surface_ref.composition, geometry, opacity)
-    };
-    if let Err(first_error) = apply_result {
-        eprintln!(
-            "{} light blur visual update failed ({first_error}); rebuilding compositor and surface",
-            window.label
-        );
-        let retry_epoch = MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-        reset_shared_compositor();
-        teardown_blur_surface(window);
-        let rebuilt = create_blur_window(
-            target_x,
-            target_y,
-            geometry.width,
-            geometry.height,
-            parent_topmost,
-            retry_epoch,
-        )?;
-        apply_surface_visuals(&rebuilt.composition, geometry, opacity)?;
-        window.surface = Some(rebuilt);
-    }
-
-    let surface = window
-        .surface
-        .as_ref()
-        .ok_or_else(|| "blur surface missing before SetWindowPos".to_string())?
-        .hwnd as HWND;
+fn position_and_verify_surface(
+    surface: HWND,
+    parent: HWND,
+    target_x: i32,
+    target_y: i32,
+    geometry: SurfaceGeometry,
+) -> Result<RECT, String> {
     let result = unsafe {
         SetWindowPos(
             surface,
@@ -989,6 +1190,200 @@ fn sync_blur_window(window: &mut BlurWindow, app: &AppHandle) -> Result<(), Stri
             actual.bottom
         ));
     }
+    Ok(actual)
+}
+
+#[cfg(target_os = "windows")]
+fn build_ready_blur_surface(
+    label: &'static str,
+    parent: HWND,
+    target_x: i32,
+    target_y: i32,
+    geometry: SurfaceGeometry,
+    opacity: f32,
+    parent_topmost: bool,
+    initial_epoch: u64,
+    reset_compositor_first: bool,
+) -> Result<(BlurSurface, RECT), String> {
+    let mut epoch = initial_epoch;
+    if reset_compositor_first {
+        epoch = MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        reset_shared_compositor();
+    }
+    let mut candidate = create_blur_window(
+        target_x,
+        target_y,
+        geometry.width,
+        geometry.height,
+        parent_topmost,
+        epoch,
+    )?;
+    if let Err(first_error) = apply_surface_visuals(&candidate.composition, geometry, opacity) {
+        if reset_compositor_first {
+            teardown_surface(candidate);
+            return Err(first_error);
+        }
+        eprintln!(
+            "{label} light blur visual update failed ({first_error}); rebuilding compositor and surface"
+        );
+        teardown_surface(candidate);
+        let retry_epoch = MATERIAL_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        reset_shared_compositor();
+        candidate = create_blur_window(
+            target_x,
+            target_y,
+            geometry.width,
+            geometry.height,
+            parent_topmost,
+            retry_epoch,
+        )?;
+        if let Err(retry_error) = apply_surface_visuals(&candidate.composition, geometry, opacity) {
+            teardown_surface(candidate);
+            return Err(retry_error);
+        }
+    }
+    let surface_hwnd = candidate.hwnd as HWND;
+    let actual = match position_and_verify_surface(surface_hwnd, parent, target_x, target_y, geometry) {
+        Ok(rect) => rect,
+        Err(error) => {
+            teardown_surface(candidate);
+            return Err(error);
+        }
+    };
+    reassert_host_backdrop(surface_hwnd);
+    Ok((candidate, actual))
+}
+
+#[cfg(target_os = "windows")]
+fn sync_blur_window(window: &mut BlurWindow, app: &AppHandle) -> Result<(), String> {
+    let parent = window.parent as HWND;
+    if unsafe { IsWindowVisible(parent) } == 0 || !system_blur_supported() {
+        teardown_blur_surface(window);
+        return Ok(());
+    }
+    let mut parent_rect = RECT::default();
+    if unsafe { GetWindowRect(parent, &mut parent_rect) } == 0 {
+        teardown_blur_surface(window);
+        return Err("GetWindowRect failed".to_string());
+    }
+    let scale = active_window_scale(app, window.label);
+    let widget_progress = CLIP_PROGRESS.load(Ordering::SeqCst);
+    let (geometry, opacity) = match window.kind {
+        BlurWindowKind::Widget => {
+            let progress = widget_progress as f32 / 1000.0;
+            (widget_geometry(parent_rect, scale, progress), 1.0)
+        }
+        BlurWindowKind::Palette => {
+            let progress = PALETTE_TRANSFORM_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
+            let opacity = PALETTE_OPACITY_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
+            (control_geometry(parent_rect, scale, progress), opacity)
+        }
+        BlurWindowKind::PaletteEditor => {
+            let progress = EDITOR_TRANSFORM_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
+            let opacity = EDITOR_OPACITY_PROGRESS.load(Ordering::SeqCst) as f32 / 1000.0;
+            (control_geometry(parent_rect, scale, progress), opacity)
+        }
+        BlurWindowKind::Control => (control_geometry(parent_rect, scale, 1.0), 1.0),
+    };
+    let parent_topmost = (unsafe { GetWindowLongW(parent, GWL_EXSTYLE) } & WS_EX_TOPMOST as i32) != 0;
+    let current_epoch = MATERIAL_EPOCH.load(Ordering::SeqCst);
+    let widget_settled = window.kind == BlurWindowKind::Widget && is_widget_animation_settled(widget_progress);
+    let startup_settle = widget_settled && STARTUP_SETTLE_PENDING.swap(false, Ordering::SeqCst);
+    let force_refresh = startup_settle
+        || (widget_settled
+            && window
+                .surface
+                .as_ref()
+                .is_some_and(|surface| surface.created_at.elapsed() >= WIDGET_SURFACE_TTL));
+    let needs_rebuild = match window.surface.as_ref() {
+        Some(surface) => surface_needs_rebuild(
+            true,
+            unsafe { IsWindow(surface.hwnd as HWND) } != 0,
+            surface.topmost,
+            parent_topmost,
+            surface.epoch,
+            current_epoch,
+            force_refresh,
+        ),
+        None => surface_needs_rebuild(false, false, false, parent_topmost, 0, current_epoch, false),
+    };
+    let target_x = parent_rect.left + geometry.x;
+    let target_y = parent_rect.top + geometry.y;
+    let actual = if needs_rebuild {
+        // Double-buffered swap: position and show the replacement behind parent
+        // before tearing down the previous surface to avoid any visible blink.
+        match build_ready_blur_surface(
+            window.label,
+            parent,
+            target_x,
+            target_y,
+            geometry,
+            opacity,
+            parent_topmost,
+            current_epoch,
+            false,
+        ) {
+            Ok((replacement, rect)) => {
+                if let Some(previous) = window.surface.replace(replacement) {
+                    teardown_surface(previous);
+                }
+                rect
+            }
+            Err(error) => {
+                teardown_blur_surface(window);
+                return Err(error);
+            }
+        }
+    } else {
+        let apply_result = {
+            let surface_ref = window
+                .surface
+                .as_ref()
+                .ok_or_else(|| "blur surface missing after creation".to_string())?;
+            apply_surface_visuals(&surface_ref.composition, geometry, opacity)
+        };
+        if let Err(first_error) = apply_result {
+            eprintln!(
+                "{} light blur visual update failed ({first_error}); rebuilding compositor and surface",
+                window.label
+            );
+            match build_ready_blur_surface(
+                window.label,
+                parent,
+                target_x,
+                target_y,
+                geometry,
+                opacity,
+                parent_topmost,
+                current_epoch,
+                true,
+            ) {
+                Ok((replacement, rect)) => {
+                    if let Some(previous) = window.surface.replace(replacement) {
+                        teardown_surface(previous);
+                    }
+                    rect
+                }
+                Err(error) => {
+                    teardown_blur_surface(window);
+                    return Err(error);
+                }
+            }
+        } else {
+            let surface = window
+                .surface
+                .as_ref()
+                .ok_or_else(|| "blur surface missing before SetWindowPos".to_string())?
+                .hwnd as HWND;
+            match position_and_verify_surface(surface, parent, target_x, target_y, geometry) {
+                Ok(rect) => rect,
+                Err(error) => {
+                    teardown_blur_surface(window);
+                    return Err(error);
+                }
+            }
+        }
+    };
     if !window.sync_verified.swap(true, Ordering::SeqCst) {
         eprintln!(
             "{} light blur verified: host backdrop enabled, parent {}x{}, surface {}x{} at ({}, {})",
@@ -1353,9 +1748,36 @@ pub fn animate_palette_material(app: AppHandle, opening: bool) {
 }
 
 #[cfg(target_os = "windows")]
+fn start_material_watchdog(app: AppHandle) {
+    if WATCHDOG_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(STARTUP_SETTLE_DELAY_MS)).await;
+        STARTUP_SETTLE_PENDING.store(true, Ordering::SeqCst);
+        sync_window_material_for(&app, "widget");
+
+        loop {
+            tokio::time::sleep(WIDGET_SURFACE_TTL).await;
+            let widget_visible = app
+                .get_webview_window("widget")
+                .and_then(|window| window.is_visible().ok())
+                .unwrap_or(false);
+            if widget_visible && is_widget_animation_settled(CLIP_PROGRESS.load(Ordering::SeqCst)) {
+                sync_window_material_for(&app, "widget");
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
 pub fn apply_window_materials(app: &AppHandle) {
     MAIN_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
     let _ = APP_HANDLE.set(app.clone());
+    ensure_material_watcher();
     let Some(widget) = app.get_webview_window("widget") else {
         eprintln!("light blur skipped: widget window missing");
         return;
@@ -1403,10 +1825,13 @@ pub fn apply_window_materials(app: &AppHandle) {
             eprintln!("{} light blur initial sync failed: {error}", window.label);
         }
     }
+    drop(slot);
+    start_material_watchdog(app.clone());
 }
 
 #[cfg(target_os = "windows")]
 pub fn destroy_window_materials() {
+    teardown_material_watcher();
     if let Some(slot) = BLUR_WINDOWS.get() {
         if let Ok(mut slot) = slot.lock() {
             for mut window in slot.drain(..) {
@@ -1562,12 +1987,52 @@ mod tests {
     }
 
     #[test]
-    fn surface_needs_rebuild_detects_missing_invalid_topmost_and_epoch_changes() {
-        assert!(!surface_needs_rebuild(true, true, true, true, 3, 3));
-        assert!(surface_needs_rebuild(false, false, false, false, 3, 3));
-        assert!(surface_needs_rebuild(true, false, true, true, 3, 3));
-        assert!(surface_needs_rebuild(true, true, false, true, 3, 3));
-        assert!(surface_needs_rebuild(true, true, true, true, 2, 3));
+    fn surface_needs_rebuild_detects_missing_invalid_topmost_epoch_and_force_refresh() {
+        assert!(!surface_needs_rebuild(true, true, true, true, 3, 3, false));
+        assert!(surface_needs_rebuild(false, false, false, false, 3, 3, false));
+        assert!(surface_needs_rebuild(true, false, true, true, 3, 3, false));
+        assert!(surface_needs_rebuild(true, true, false, true, 3, 3, false));
+        assert!(surface_needs_rebuild(true, true, true, true, 2, 3, false));
+        assert!(surface_needs_rebuild(true, true, true, true, 3, 3, true));
+    }
+
+    #[test]
+    fn widget_animation_settled_only_at_endpoints() {
+        assert!(is_widget_animation_settled(0));
+        assert!(is_widget_animation_settled(-5));
+        assert!(is_widget_animation_settled(1000));
+        assert!(is_widget_animation_settled(1005));
+        assert!(!is_widget_animation_settled(1));
+        assert!(!is_widget_animation_settled(500));
+        assert!(!is_widget_animation_settled(999));
+    }
+
+    #[test]
+    fn session_change_refreshes_on_unlock_and_connect_only() {
+        assert!(should_refresh_on_session_change(WTS_SESSION_UNLOCK as WPARAM));
+        assert!(should_refresh_on_session_change(WTS_CONSOLE_CONNECT as WPARAM));
+        assert!(should_refresh_on_session_change(WTS_REMOTE_CONNECT as WPARAM));
+        assert!(should_refresh_on_session_change(WTS_SESSION_LOGON as WPARAM));
+        assert!(!should_refresh_on_session_change(7)); // WTS_SESSION_LOCK
+    }
+
+    #[test]
+    fn power_setting_refreshes_on_display_wake_or_power_saver_change() {
+        assert!(should_refresh_on_power_setting(GUID_CONSOLE_DISPLAY_STATE, Some(1)));
+        assert!(should_refresh_on_power_setting(GUID_CONSOLE_DISPLAY_STATE, Some(2)));
+        assert!(!should_refresh_on_power_setting(GUID_CONSOLE_DISPLAY_STATE, Some(0)));
+        assert!(should_refresh_on_power_setting(GUID_SESSION_DISPLAY_STATUS, Some(1)));
+        assert!(!should_refresh_on_power_setting(GUID_SESSION_DISPLAY_STATUS, Some(0)));
+        assert!(should_refresh_on_power_setting(GUID_MONITOR_POWER_ON, Some(1)));
+        assert!(!should_refresh_on_power_setting(GUID_MONITOR_POWER_ON, Some(0)));
+        assert!(should_refresh_on_power_setting(GUID_LIDSWITCH_STATE_CHANGE, Some(1)));
+        assert!(!should_refresh_on_power_setting(GUID_LIDSWITCH_STATE_CHANGE, Some(0)));
+        assert!(should_refresh_on_power_setting(GUID_POWER_SAVING_STATUS, Some(0)));
+        assert!(should_refresh_on_power_setting(GUID_POWER_SAVING_STATUS, Some(1)));
+        assert!(!should_refresh_on_power_setting(
+            GUID::from_u128(0x11111111_2222_3333_4444_555555555555),
+            Some(1),
+        ));
     }
 
     #[test]

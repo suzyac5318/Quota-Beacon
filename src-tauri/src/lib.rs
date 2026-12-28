@@ -1655,6 +1655,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     }
                 }
                 "refresh" => {
+                    window_material::refresh_window_materials(app);
                     let _ = app.emit_to("widget", "refresh-requested", "manual");
                 }
                 "unlock" => {

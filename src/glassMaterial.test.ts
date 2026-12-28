@@ -76,6 +76,17 @@ describe("Windows glass material", () => {
     expect(nativeMaterial).toContain("DestroyWindow");
     expect(nativeMaterial).toContain("WS_EX_TOPMOST");
     expect(nativeMaterial).toContain("refresh_window_materials");
+    expect(nativeMaterial).toContain("QuotaBeaconMaterialWatcher");
+    expect(nativeMaterial).toContain("WTSRegisterSessionNotification");
+    expect(nativeMaterial).toContain("WM_WTSSESSION_CHANGE");
+    expect(nativeMaterial).toContain("RegisterPowerSettingNotification");
+    expect(nativeMaterial).toContain("PBT_POWERSETTINGCHANGE");
+    expect(nativeMaterial).toContain("GUID_CONSOLE_DISPLAY_STATE");
+    expect(nativeMaterial).toContain("TaskbarCreated");
+    expect(nativeMaterial).toContain("WIDGET_SURFACE_TTL");
+    expect(nativeMaterial).toContain("is_widget_animation_settled");
+    expect(nativeMaterial).toContain("should_refresh_on_session_change");
+    expect(nativeMaterial).toContain("should_refresh_on_power_setting");
     expect(nativeMaterial).not.toContain("DWMSBT_TRANSIENTWINDOW");
     expect(nativeMaterial).not.toContain("SetWindowCompositionAttribute");
     expect(nativeMaterial).not.toContain("GLASS_TINT");
