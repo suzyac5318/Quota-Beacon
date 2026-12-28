@@ -34,22 +34,20 @@ button, input { font: inherit; }
     linear-gradient(var(--glass-card-tint, rgba(237,243,248,.2)), var(--glass-card-tint, rgba(237,243,248,.2))),
     var(--glass-card-surface);
   box-shadow: inset 0 0 0 var(--glass-stroke-width) var(--glass-border);
-  padding: 30px 30px 27px;
+  padding: 0;
   isolation: isolate;
+  contain: layout style;
   user-select: none;
   transform-origin: top left;
-  will-change: width, height, margin, border-radius, transform;
+  will-change: transform;
   backdrop-filter: blur(13.5px) saturate(1.18);
   -webkit-backdrop-filter: blur(13.5px) saturate(1.18);
   transition:
     width .4s var(--morph-spring),
     height .4s var(--morph-spring),
     margin .4s var(--morph-spring),
-    padding .4s var(--morph-spring),
     border-radius .4s var(--morph-spring),
-    box-shadow .28s ease,
-    transform .18s ease,
-    background-color .8s ease;
+    transform .18s ease;
 }
 .quota-card { color: var(--card-foreground, #17191f); }
 .quota-card--compact {
@@ -69,11 +67,8 @@ button, input { font: inherit; }
     width .19s 90ms var(--morph-spring),
     height .19s 90ms var(--morph-spring),
     margin .19s 90ms var(--morph-spring),
-    padding .19s 90ms var(--morph-spring),
     border-radius .19s 90ms var(--morph-spring),
-    box-shadow .19s 90ms ease,
-    transform .18s ease,
-    background-color .8s ease;
+    transform .18s ease;
 }
 .quota-card--compact.quota-card--hovered {
   transform: translateY(-2px);
@@ -94,9 +89,23 @@ button, input { font: inherit; }
     radial-gradient(circle at 52% 12%, color-mix(in srgb, var(--cool, #849cd6) 90%, transparent) 0 22%, transparent 52%),
     linear-gradient(var(--gradient-angle, 145deg), var(--cool, #6d82b4), var(--mid, #c7c9d1) 47%, var(--linear-warm, var(--warm, #ff7653)) 83%, var(--linear-end, #ffc37c));
   animation: drift var(--motion-duration, 18s) ease-in-out infinite alternate;
-  filter: brightness(var(--card-brightness, 100%));
   opacity: var(--aurora-opacity, .55);
   transform: translate3d(-2%, -2%, 0) scale(1.1);
+  will-change: transform;
+}
+.quota-card > .aurora {
+  inset: auto;
+  top: -112px;
+  left: -112px;
+  width: 544px;
+  height: 544px;
+  contain: strict;
+}
+.quota-card--compact > .aurora {
+  animation-play-state: paused;
+}
+.design-workbench .aurora, .screenshot-stage .aurora {
+  filter: brightness(var(--card-brightness, 100%));
 }
 
 @keyframes drift { to { transform: translate3d(5%, 4%, 0) scale(1.16) rotate(2deg); } }
@@ -109,13 +118,12 @@ button, input { font: inherit; }
   display: grid;
   place-items: center;
   opacity: 0;
-  filter: blur(3px);
   pointer-events: none;
   transform: translateY(6px);
-  transition: opacity 140ms 80ms ease, transform 140ms 80ms ease, filter 140ms 80ms ease;
-  will-change: opacity, transform, filter;
+  transition: opacity 140ms 80ms ease, transform 140ms 80ms ease;
+  will-change: opacity, transform;
 }
-.quota-card--compact .collapsed-content { opacity: 1; filter: blur(0); transform: translateY(0); transition-duration: 100ms; transition-delay: 160ms; }
+.quota-card--compact .collapsed-content { opacity: 1; transform: translateY(0); transition-duration: 100ms; transition-delay: 160ms; }
 .collapsed-metric { display: flex; align-items: baseline; justify-content: center; line-height: 1; letter-spacing: -.06em; transform: translate(0, -1px); }
 .collapsed-metric span { font-size: 35px; font-weight: 560; line-height: 1; font-variant-numeric: tabular-nums; }
 .collapsed-metric small { margin: 0 0 0 1px; font-size: 13px; font-weight: 750; line-height: 1; letter-spacing: 0; }
@@ -129,6 +137,14 @@ button, input { font: inherit; }
    Scale only the expanded layer, leaving the native clip and orb unchanged. */
 @media (min-width: 121px) and (min-height: 121px) {
   .expanded-content { zoom: min(1, tan(atan2(100vmin, 320px))); }
+  @supports (width: calc(10px / min(1, tan(atan2(100vmin, 320px))))) {
+    html[data-native-glass="true"] .expanded-content {
+      inset: 0 auto auto 0;
+      width: calc((100vw - 2px) / min(1, tan(atan2(100vmin, 320px))));
+      height: calc((100vh - 2px) / min(1, tan(atan2(100vmin, 320px))));
+      contain: layout style;
+    }
+  }
 }
 .quota-card--compact .expanded-content { pointer-events: none; }
 .card-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; cursor: default; }
@@ -149,7 +165,7 @@ button, input { font: inherit; }
 .provider-switcher__icon--antigravity { filter: saturate(.25) opacity(.76); transition: filter 160ms ease; }
 .provider-switcher__button:hover .provider-switcher__icon--antigravity,
 .provider-switcher__button--active .provider-switcher__icon--antigravity { filter: none; }
-.quota-reveal, .expanded-primary { opacity: 1; filter: blur(0); transform: translateY(0); transition: opacity 180ms ease, transform 180ms ease, filter 180ms ease; will-change: opacity, transform, filter; }
+.quota-reveal, .expanded-primary { opacity: 1; transform: translateY(0); transition: opacity 180ms ease, transform 180ms ease; will-change: opacity, transform; }
 .expanded-primary { transition-duration: 150ms; }
 .quota-card:not(.quota-card--compact) .expanded-primary { transition-delay: 130ms; }
 .quota-card:not(.quota-card--compact) .quota-reveal--0 { transition-delay: 180ms; }
@@ -157,7 +173,7 @@ button, input { font: inherit; }
 .quota-card:not(.quota-card--compact) .quota-reveal--2 { transition-delay: 240ms; }
 .quota-card:not(.quota-card--compact) .quota-reveal--3 { transition-delay: 270ms; }
 .quota-card:not(.quota-card--compact) .quota-reveal--4 { transition-delay: 300ms; }
-.quota-card--compact .quota-reveal, .quota-card--compact .expanded-primary { opacity: 0; filter: blur(3px); pointer-events: none; transform: translateY(6px); transition-duration: 90ms; }
+.quota-card--compact .quota-reveal, .quota-card--compact .expanded-primary { opacity: 0; pointer-events: none; transform: translateY(6px); transition-duration: 90ms; }
 .quota-card--compact .expanded-primary { transform: translate(-2px, -6px); transition-duration: 110ms; transition-delay: 80ms; }
 .quota-card--compact .quota-reveal--4 { transition-delay: 0ms; }
 .quota-card--compact .quota-reveal--3 { transition-delay: 15ms; }
@@ -370,7 +386,8 @@ button, input { font: inherit; }
 .error-refresh-button:active { transform: scale(.97); }
 .error-refresh-button:disabled { opacity: .55; cursor: default; }
 .error-refresh-button svg { width: 13px; height: 13px; }
-.loading-card { display: grid; place-items: center; color: #243043; background-color: rgba(235,241,247,.78); cursor: default; }
+.loading-card { display: grid; place-items: center; padding: 30px 30px 27px; color: #243043; background-color: rgba(235,241,247,.78); cursor: default; }
+.loading-card.quota-card--compact { padding: 0; }
 .loading-card__header { position: absolute; top: 24px; left: 27px; right: 27px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .quota-sync { display: grid; justify-items: center; gap: 16px; }
 .quota-sync strong { font-size: 15px; font-weight: 600; }
@@ -392,6 +409,21 @@ button, input { font: inherit; }
     -webkit-backdrop-filter: none;
   }
   .aurora { opacity: .12; }
+}
+html[data-native-glass="true"] .quota-card,
+html[data-native-glass="true"] .loading-card,
+html[data-native-glass="true"] .quota-orb,
+html[data-native-glass="true"] .palette-preview,
+html[data-native-glass="true"] .palette-editor,
+html[data-native-glass="true"] .account-switcher,
+html[data-native-glass="true"] .account-chip,
+html[data-native-glass="true"] .provider-switcher,
+html[data-native-glass="true"] .collapsed-unavailable,
+html[data-native-glass="true"] .orb-unavailable,
+html[data-native-glass="true"] .status-icon,
+html[data-native-glass="true"] .error-refresh-button {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 @media (prefers-contrast: more) {
   .quota-card, .loading-card, .quota-orb, .palette-preview, .palette-editor, .account-switcher { --glass-border: #17191f; border-color: transparent; background: rgba(255,255,255,.96); }

@@ -9,6 +9,10 @@ import "./styles.css";
 
 const params = new URLSearchParams(window.location.search);
 
+if ("__TAURI_INTERNALS__" in window) {
+  document.documentElement.dataset.nativeGlass = "true";
+}
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>{params.has("account-switcher") ? <AccountSwitcher /> : params.has("palette-editor") ? <PaletteEditor /> : params.has("palette") ? <PalettePreview /> : params.has("designer") ? <DesignPlayground /> : <App />}</React.StrictMode>,
 );

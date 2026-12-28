@@ -2,6 +2,12 @@
 
 本文件记录本仓库可核实的版本与开发里程碑。未创建 Git 提交或标签的工作统一标记为“未发布”，不追溯虚构版本号。
 
+## 1.12.0 — 2026-12-28
+
+- 优化低性能核显环境下悬浮球展开/收起卡顿问题，同时保持原有视觉设计、101 级配色、0.5px 内描边、圆角、2 帧防抢跑同步与 `1.11.17` 毛玻璃防变黑机制不变。
+- 原生毛玻璃层（`src-tauri/src/window_material.rs`）：Direct2D 高斯模糊切换为 `D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED`；缓存 DWM 合成/系统透明/节能状态（仅在系统事件、唤醒及 watchdog 周期标脏刷新，动画期间零注册表与电源查询）；将伴生 HWND 外框与 DirectComposition Sprite 位置/裁切/透明度解耦，展开动画期间跳过 `SetWindowPos` 与冗余 `GetWindowRect` 回读，并按脏标记跳过无变化的 Visual 更新；将 180s 看门狗重建限定为 `TTL_REFRESH_PENDING` 仅在非动画落定同步时触发；为 `animate_palette_material` 增加并发合并且仅同步相关弹窗。
+- 前端渲染与同步（`src/main.tsx`、`src/styles.css`、`src/App.tsx`、`src/components/*`）：桌面环境标记 `data-native-glass="true"` 以禁用已被原生毛玻璃覆盖的冗余 CSS `backdrop-filter`；移除 `.collapsed-content` 与 `.quota-reveal` / `.expanded-primary` 的 7 组动态 `filter: blur(3px)` 动画并精简 `.quota-card` 过渡/合成提示；固定 `.quota-card > .aurora` 尺寸并在紧凑态暂停漂移、仅在设计调试台保留 `brightness` 滤镜；展开时固定 `.expanded-content` 尺寸避免逐帧全树重排；`setWidgetClipProgress` 增加在途背压合并，缓存卡片 DOM 引用，非 DPI 变化的 `resize` 延后校验 CSS scale，并用 `useMemo`/`memo` 减少展开瞬间组件重渲染。
+
 ## 1.11.17 — 2026-12-28
 
 - 修复 Windows 主卡片常驻原生毛玻璃层 `QuotaBeaconLightBlur` 在锁屏解锁、显示器熄屏唤醒、资源管理器重建或运行中无事件通知的情况下，被 DWM 静默切断宿主背景采样绑定并回退为纯黑底的问题。

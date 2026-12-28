@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { memo, useId } from "react";
 import type { Language, ProviderId } from "../types";
 import { copy, normalizeLanguage } from "../lib/i18n";
 
@@ -63,7 +63,7 @@ export function AntigravityIcon({ className }: { className?: string } = {}) {
   );
 }
 
-export function ProviderSwitcher({ activeProvider, onSelect, language }: Props) {
+export const ProviderSwitcher = memo(function ProviderSwitcher({ activeProvider, onSelect, language }: Props) {
   const t = copy[normalizeLanguage(language)];
   return (
     <div
@@ -94,4 +94,4 @@ export function ProviderSwitcher({ activeProvider, onSelect, language }: Props) 
       </button>
     </div>
   );
-}
+});

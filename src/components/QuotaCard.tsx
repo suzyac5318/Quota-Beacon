@@ -150,6 +150,10 @@ export const QuotaCard = memo(function QuotaCard({
   const conversationMetricLabel = conversationTokenUsage.totalTokens === null
     ? t.tokenCurrentWindowUnavailable
     : t.tokenCurrentWindowAria(formatExactTokens(conversationTokenUsage.totalTokens, language));
+  const cardStyle = useMemo(
+    () => (primary === null ? undefined : quotaThemeStyle(primary, paletteColors)),
+    [paletteColors, primary],
+  );
   const creditExpirations = useMemo(() => (snapshot.resetCreditExpiresAt ?? []).map((value, index) => {
     return t.creditItem(index, formatDateTime(value, language));
   }), [language, snapshot.resetCreditExpiresAt, t]);
@@ -157,7 +161,7 @@ export const QuotaCard = memo(function QuotaCard({
   return (
     <main
       className={`quota-card quota-card--${snapshot.status}${isAntigravity ? " quota-card--antigravity" : ""}${dualQuota ? " quota-card--dual-quota" : weeklyOnly ? " quota-card--weekly-only" : ""}${compact ? " quota-card--compact" : ""}${hovered ? " quota-card--hovered" : ""}`}
-      style={primary === null ? undefined : quotaThemeStyle(primary, paletteColors)}
+      style={cardStyle}
       onMouseEnter={() => onHover(true)}
       onMouseLeave={() => onHover(false)}
       onMouseDown={(event) => { if (event.button === 0) void onDrag(); }}

@@ -606,4 +606,91 @@ describe("quota refresh coordination", () => {
     await act(async () => resolveNext([pushedNext]));
     view.unmount();
   });
+
+  it("coalesces in-flight widget clip progress updates and always delivers the final state", async () => {
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 100 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 100 });
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      return window.setTimeout(() => cb(performance.now()), 0);
+    });
+    const resolvers: Array<() => void> = [];
+    vi.mocked(setWidgetClipProgress).mockImplementation(() => new Promise<void>((resolve) => {
+      resolvers.push(resolve);
+    }));
+    let resolveExpand!: () => void;
+    vi.mocked(setWidgetExpanded).mockReturnValueOnce(new Promise<void>((resolve) => {
+      resolveExpand = resolve;
+    }));
+    vi.mocked(fetchSnapshots).mockResolvedValue([snapshot]);
+
+    const view = render(<App />);
+    await waitFor(() => expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("74"));
+    const card = view.container.querySelector("main")!;
+    let currentCardSize = 80;
+    const rectSpy = vi.spyOn(card, "getBoundingClientRect").mockImplementation(() => ({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: currentCardSize,
+      bottom: currentCardSize,
+      width: currentCardSize,
+      height: currentCardSize,
+      toJSON: () => ({}),
+    }));
+
+    // Flush the initial mount sync call so clipSyncInFlight starts idle.
+    while (resolvers.length > 0) {
+      await act(async () => {
+        resolvers.shift()?.();
+        await Promise.resolve();
+      });
+    }
+    vi.mocked(setWidgetClipProgress).mockClear();
+
+    fireEvent.mouseEnter(card);
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+
+    await act(async () => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 320 });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 320 });
+      resolveExpand();
+      await new Promise((resolve) => window.setTimeout(resolve, 20));
+    });
+
+    // Advance card sizes rapidly while the first in-flight IPC has not resolved yet.
+    const sequence = [120, 160, 200, 240, 280, 320, 320, 320];
+    for (const size of sequence) {
+      currentCardSize = size;
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 10));
+      });
+    }
+
+    // Only 1 IPC call should be active concurrently while previous one is unresolved.
+    expect(vi.mocked(setWidgetClipProgress).mock.calls).toHaveLength(1);
+    const firstSent = vi.mocked(setWidgetClipProgress).mock.calls[0][0];
+    expect(firstSent).toBeGreaterThan(0);
+    expect(firstSent).toBeLessThan(1);
+
+    // Resolving in-flight IPC drains the latest coalesced value directly to 1.
+    while (resolvers.length > 0) {
+      await act(async () => {
+        resolvers.shift()?.();
+        await Promise.resolve();
+      });
+    }
+
+    const sent = vi.mocked(setWidgetClipProgress).mock.calls.map(([progress]) => progress);
+    expect(sent[sent.length - 1]).toBe(1);
+    expect(sent.length).toBeLessThanOrEqual(2);
+
+    rectSpy.mockRestore();
+    rafSpy.mockRestore();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight });
+    view.unmount();
+  });
 });

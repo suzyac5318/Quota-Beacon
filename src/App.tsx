@@ -65,6 +65,8 @@ export default function App() {
   const compactRef = useRef(compact);
   compactRef.current = compact;
   const clipProgressRef = useRef(compact ? 0 : 1);
+  const clipSyncInFlight = useRef(false);
+  const pendingClipProgress = useRef<number | null>(null);
   const clipSyncFrame = useRef<number | null>(null);
   const clipSyncGeneration = useRef(0);
   const expandSequence = useRef(0);
@@ -75,6 +77,23 @@ export default function App() {
   const language = normalizeLanguage(preferences.language);
   const t = copy[language];
 
+  const flushWidgetClipProgress = useCallback((value: number) => {
+    clipSyncInFlight.current = true;
+    void setWidgetClipProgress(value)
+      .catch((error) => {
+        reportOperationError("Widget clip progress sync failed.", error);
+      })
+      .finally(() => {
+        const queued = pendingClipProgress.current;
+        if (queued !== null) {
+          pendingClipProgress.current = null;
+          flushWidgetClipProgress(queued);
+          return;
+        }
+        clipSyncInFlight.current = false;
+      });
+  }, []);
+
   const emitWidgetClipProgress = useCallback((progress: number, force = false) => {
     const clamped = Math.max(0, Math.min(1, progress));
     if (
@@ -83,11 +102,13 @@ export default function App() {
       || ((clamped === 0 || clamped === 1) && clipProgressRef.current !== clamped)
     ) {
       clipProgressRef.current = clamped;
-      void setWidgetClipProgress(clamped).catch((error) => {
-        reportOperationError("Widget clip progress sync failed.", error);
-      });
+      if (clipSyncInFlight.current) {
+        pendingClipProgress.current = clamped;
+        return;
+      }
+      flushWidgetClipProgress(clamped);
     }
-  }, []);
+  }, [flushWidgetClipProgress]);
 
   const stopWidgetClipSync = useCallback(() => {
     clipSyncGeneration.current += 1;
@@ -102,10 +123,13 @@ export default function App() {
     const generation = clipSyncGeneration.current;
     const startedAt = performance.now();
     const filter = targetExpanded ? createExpandProgressFilter(EXPAND_COMMIT_LAG_FRAMES) : null;
+    let card: HTMLElement | null = null;
 
     const step = () => {
       if (clipSyncGeneration.current !== generation) return;
-      const card = document.querySelector<HTMLElement>("main.quota-card, main.loading-card");
+      if (!card || !card.isConnected) {
+        card = document.querySelector<HTMLElement>("main.quota-card, main.loading-card");
+      }
       const rect = card?.getBoundingClientRect();
       const measured = rect
         ? measureCardExpandProgress(rect.width, rect.height, window.innerWidth, window.innerHeight)
@@ -178,17 +202,36 @@ export default function App() {
 
   useEffect(() => {
     let frame = 0;
-    const syncScale = () => {
+    let timer: number | null = null;
+    let lastDpr = window.devicePixelRatio;
+    const scheduleScaleSync = () => {
       window.cancelAnimationFrame(frame);
       frame = window.requestAnimationFrame(() => {
         void syncWidgetCssScale(window.innerWidth);
       });
     };
-    syncScale();
+    const syncScale = () => {
+      if (window.devicePixelRatio !== lastDpr) {
+        lastDpr = window.devicePixelRatio;
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+        scheduleScaleSync();
+        return;
+      }
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        scheduleScaleSync();
+      }, 220);
+    };
+    scheduleScaleSync();
     window.addEventListener("resize", syncScale);
     window.visualViewport?.addEventListener("resize", syncScale);
     return () => {
       window.cancelAnimationFrame(frame);
+      if (timer !== null) window.clearTimeout(timer);
       window.removeEventListener("resize", syncScale);
       window.visualViewport?.removeEventListener("resize", syncScale);
     };

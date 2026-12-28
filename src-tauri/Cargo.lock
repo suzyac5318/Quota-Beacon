@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "quota-beacon"
-version = "1.11.17"
+version = "1.12.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

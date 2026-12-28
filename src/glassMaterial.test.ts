@@ -5,6 +5,7 @@ import tauriConfig from "../src-tauri/tauri.conf.json";
 import capabilities from "../src-tauri/capabilities/default.json";
 import cargoManifest from "../src-tauri/Cargo.toml?raw";
 import frontendApp from "./App.tsx?raw";
+import frontendMain from "./main.tsx?raw";
 import frontendBridge from "./lib/bridge.ts?raw";
 import nativeApp from "../src-tauri/src/lib.rs?raw";
 import nativeMaterial from "../src-tauri/src/window_material.rs?raw";
@@ -166,5 +167,19 @@ describe("Windows glass material", () => {
     expect(styles).toContain(".palette-editor { width: 100%; height: 100%; overflow: hidden; padding: 11px 16px 10px; border: 1px solid transparent;");
     expect(styles.match(/backdrop-filter: blur\(13\.5px\) saturate\(1\.18\)/g)?.length).toBeGreaterThanOrEqual(3);
     expect(styles.match(/backdrop-filter: blur\(12px\) saturate\(1\.18\)/g)?.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("avoids per-frame HWND moves and redundant WebView blur during expansion", () => {
+    expect(nativeMaterial).toContain("D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED");
+    expect(nativeMaterial).toContain("surface_hwnd_needs_reposition");
+    expect(nativeMaterial).toContain("surface_visuals_changed");
+    expect(nativeMaterial).toContain("BLUR_SUPPORTED_DIRTY");
+    expect(nativeMaterial).toContain("SetOffset");
+    expect(nativeMaterial).toContain("TTL_REFRESH_PENDING");
+    expect(frontendMain).toContain('nativeGlass = "true"');
+    expect(styles).toContain('html[data-native-glass="true"] .quota-card');
+    expect(styles).toContain(".quota-card > .aurora");
+    expect(styles).toContain(".quota-card--compact > .aurora");
+    expect(styles).not.toContain("filter: blur(3px)");
   });
 });

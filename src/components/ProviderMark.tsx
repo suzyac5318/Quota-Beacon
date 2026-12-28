@@ -1,8 +1,9 @@
+import { memo } from "react";
 import codexLogo from "../../codex.svg";
 import type { ProviderId } from "../types";
 import { AntigravityIcon } from "./ProviderSwitcher";
 
-export function ProviderMark({
+export const ProviderMark = memo(function ProviderMark({
   provider = "codex",
   active = false,
   onClick,
@@ -24,4 +25,4 @@ export function ProviderMark({
       {isAntigravity ? <AntigravityIcon className="provider-mark__icon--antigravity" /> : <img src={codexLogo} alt="" />}
     </button>
   );
-}
+});
