@@ -63,7 +63,9 @@ const cargoVersion = cargoToml.match(/\[package\][\s\S]*?^version\s*=\s*"([^"]+)
 const cargoLockVersion = readText("src-tauri/Cargo.lock").match(
   /\[\[package\]\]\s+name\s*=\s*"quota-beacon"\s+version\s*=\s*"([^"]+)"/m,
 )?.[1];
-const readmeVersion = readText("README.md").match(/> 当前 Windows 版本：`([^`]+)`/)?.[1];
+const readmeVersion = readText("README.md").match(
+  /> (?:Current Windows version:\s*|当前 Windows 版本：\s*)`([^`]+)`/,
+)?.[1];
 const versionSources = {
   VERSION: version,
   "package.json": packageVersion,
@@ -73,6 +75,11 @@ const versionSources = {
   "src-tauri/tauri.conf.json": tauriConfig.version,
   "README.md": readmeVersion,
 };
+if (existsSync(join(repositoryRoot, "README.zh-CN.md"))) {
+  versionSources["README.zh-CN.md"] = readText("README.zh-CN.md").match(
+    /> 当前 Windows 版本：\s*`([^`]+)`/,
+  )?.[1];
+}
 for (const [source, sourceVersion] of Object.entries(versionSources)) {
   if (sourceVersion !== version) {
     fail(`${source} has version ${sourceVersion ?? "<missing>"}; expected ${version}.`);
